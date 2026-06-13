@@ -1,0 +1,11 @@
+data: {"choices":[{"index":0,"delta":{"content":"See "},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{"annotations":[{"type":"url_citation","url_citation":{"start_index":0,"end_index":5,"url":"https://example.com","title":"Example"}}]},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{"content":"and "},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{"annotations":[{"type":"url_citation","url_citation":{"start_index":6,"end_index":10,"url":"https://second.org","title":"Second"}}]},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{"annotations":[{"type":"url_citation","url_citation":{"start_index":11,"end_index":15,"url":"https://example.com","title":"Example Duplicate"}}]},"finish_reason":null}]}
+
+data: [DONE]

@@ -1,0 +1,9 @@
+data: {"choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{"content":", "},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{"content":"world"},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{"content":"!"},"finish_reason":null}]}
+
+data: [DONE]

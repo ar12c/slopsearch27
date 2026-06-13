@@ -1,0 +1,7 @@
+data: {"choices":[{"index":0,"delta":{"content":"Good"},"finish_reason":null}]}
+
+data: {garbage not json
+
+data: {"choices":[{"index":0,"delta":{"content":"Bye"},"finish_reason":null}]}
+
+data: [DONE]
