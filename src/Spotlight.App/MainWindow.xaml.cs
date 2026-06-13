@@ -73,6 +73,10 @@ public sealed partial class MainWindow : Window
     private ShapeVisual? _pillVisual;
     private ShapeVisual? _drawerVisual;
     private CompositionRoundedRectangleGeometry? _drawerGeometry;
+    // Soft drop-shadow host for the drawer (spec §4 part 3). Sized/positioned to
+    // the *expanded* drawer and faded in/out with the content (not morphed with
+    // the bloom) — see OpenDrawer/CollapseDrawer.
+    private SpriteVisual? _drawerShadowHost;
     private bool _glassBuilt;
     private bool _drawerOpen;
 
@@ -243,32 +247,50 @@ public sealed partial class MainWindow : Window
         {
             _compositor = ElementCompositionPreview.GetElementVisual(RootGrid).Compositor;
 
-            // NOTE: LiquidGlass.CreateGlassShadow returns a DropShadow, but a
-            // DropShadow can only be hosted by a SpriteVisual/ContainerVisual —
-            // not the ShapeVisual the glass helper returns (this SDK doesn't
-            // expose Shadow on ShapeVisual). We therefore rely on the XAML rim
-            // borders for edge definition. A soft drop shadow would require
-            // wrapping each surface in a SpriteVisual, which conflicts with the
-            // helper animating the ShapeVisual geometry directly — out of scope
-            // for Tier 1. (Runtime: surfaces will have crisp edges, no soft cast.)
+            // Each surface is mounted inside a ContainerVisual that stacks a
+            // SpriteVisual *shadow host* (bottom) under the glass ShapeVisual
+            // (top). The shadow host carries LiquidGlass.CreateGlassShadow with a
+            // rounded-rect mask so the soft drop shadow matches the surface
+            // corners (spec §4 part 3 — the "disconnected floating surfaces"
+            // look). DropShadow can't attach to a ShapeVisual directly, hence the
+            // dedicated SpriteVisual host. ShadowMargin reserves room so the cast
+            // shadow isn't clipped by the (transparent) window bounds.
 
-            // -- Pill: static rounded glass surface mounted behind PillGlassHost. --
+            // -- Pill: static rounded glass surface + always-on shadow. --
             var (pillVisual, _) = LiquidGlass.CreateGlassSurface(
                 _compositor,
                 new Vector2(PillWidth, PillHeight),
                 PillCornerRadius);
             _pillVisual = pillVisual;
-            ElementCompositionPreview.SetElementChildVisual(PillGlassHost, pillVisual);
+
+            var pillContainer = _compositor.CreateContainerVisual();
+            pillContainer.Size = new Vector2(PillWidth, PillHeight);
+            var pillShadowHost = CreateShadowHost(
+                _compositor, new Vector2(PillWidth, PillHeight), PillCornerRadius);
+            pillContainer.Children.InsertAtBottom(pillShadowHost); // shadow behind glass
+            pillContainer.Children.InsertAtTop(pillVisual);
+            ElementCompositionPreview.SetElementChildVisual(PillGlassHost, pillContainer);
 
             // -- Drawer: glass surface that blooms. Built at expanded size, then
-            //    seeded collapsed by AnimateBloom* on open/close. --
+            //    seeded collapsed by AnimateBloom* on open/close. The shadow host
+            //    is sized to the *expanded* drawer (r24) and faded in/out with the
+            //    content rather than morphed through the bloom (see OpenDrawer). --
             var (drawerVisual, drawerGeometry) = LiquidGlass.CreateGlassSurface(
                 _compositor,
                 new Vector2(DrawerWidth, DrawerMaxHeight),
                 DrawerCornerRadius);
             _drawerVisual = drawerVisual;
             _drawerGeometry = drawerGeometry;
-            ElementCompositionPreview.SetElementChildVisual(DrawerGlassHost, drawerVisual);
+
+            var drawerContainer = _compositor.CreateContainerVisual();
+            drawerContainer.Size = new Vector2(DrawerWidth, DrawerMaxHeight);
+            _drawerShadowHost = CreateShadowHost(
+                _compositor, new Vector2(DrawerWidth, DrawerMaxHeight), DrawerCornerRadius);
+            // Hidden until the drawer settles open (faded with DrawerContent).
+            _drawerShadowHost.Opacity = 0f;
+            drawerContainer.Children.InsertAtBottom(_drawerShadowHost); // shadow behind glass
+            drawerContainer.Children.InsertAtTop(drawerVisual);
+            ElementCompositionPreview.SetElementChildVisual(DrawerGlassHost, drawerContainer);
 
             _glassBuilt = true;
         }
@@ -278,6 +300,46 @@ public sealed partial class MainWindow : Window
             // borders/rims so the UI remains usable (verify visually).
             _glassBuilt = false;
         }
+    }
+
+    /// <summary>
+    /// Builds a <see cref="SpriteVisual"/> that casts a soft, rounded-corner drop
+    /// shadow matching a glass surface of <paramref name="size"/> /
+    /// <paramref name="cornerRadius"/>. The shadow silhouette is masked to the
+    /// rounded rect via a <see cref="CompositionVisualSurface"/> rendered from an
+    /// opaque rounded-rect shape, so the cast is rounded rather than a hard
+    /// rectangle. Insert this BELOW the glass <see cref="ShapeVisual"/> so the
+    /// shadow sits behind it.
+    /// </summary>
+    private static SpriteVisual CreateShadowHost(
+        Compositor compositor, Vector2 size, float cornerRadius)
+    {
+        // Opaque rounded-rect shape used purely as the shadow's silhouette source.
+        var maskGeometry = compositor.CreateRoundedRectangleGeometry();
+        maskGeometry.Size = size;
+        maskGeometry.CornerRadius = new Vector2(cornerRadius, cornerRadius);
+
+        var maskShape = compositor.CreateSpriteShape(maskGeometry);
+        maskShape.FillBrush = compositor.CreateColorBrush(Microsoft.UI.Colors.White);
+
+        var maskShapeVisual = compositor.CreateShapeVisual();
+        maskShapeVisual.Size = size;
+        maskShapeVisual.Shapes.Add(maskShape);
+
+        // Render the opaque rounded rect to a surface and use its alpha as the
+        // DropShadow mask, giving the shadow rounded corners.
+        var visualSurface = compositor.CreateVisualSurface();
+        visualSurface.SourceVisual = maskShapeVisual;
+        visualSurface.SourceSize = size;
+        var maskBrush = compositor.CreateSurfaceBrush(visualSurface);
+
+        var shadow = LiquidGlass.CreateGlassShadow(compositor);
+        shadow.Mask = maskBrush;
+
+        var host = compositor.CreateSpriteVisual();
+        host.Size = size;
+        host.Shadow = shadow;
+        return host;
     }
 
     // ---------------------------------------------------------------------
@@ -416,6 +478,12 @@ public sealed partial class MainWindow : Window
 
         // Content disappears immediately so the morph isn't fighting it.
         DrawerContent.Opacity = 0;
+        // The drop shadow fades out first too (it belongs to the resting drawer,
+        // not the collapsing seed circle).
+        if (_drawerShadowHost is not null)
+        {
+            _drawerShadowHost.Opacity = 0f;
+        }
 
         if (!_glassBuilt || _drawerVisual is null || _drawerGeometry is null)
         {
@@ -482,6 +550,18 @@ public sealed partial class MainWindow : Window
             DrawerContent.Opacity = 1;
             visual.StartAnimation("Opacity", fade);
             visual.StartAnimation("Offset", slide);
+
+            // Fade the drop shadow in on the same delayed schedule so it appears
+            // as the drawer settles open (and is already faded out on collapse).
+            if (_drawerShadowHost is not null)
+            {
+                var shadowFade = compositor.CreateScalarKeyFrameAnimation();
+                shadowFade.InsertKeyFrame(1f, 1f);
+                shadowFade.Duration = TimeSpan.FromMilliseconds(160);
+                shadowFade.DelayTime = delay;
+                shadowFade.DelayBehavior = AnimationDelayBehavior.SetInitialValueBeforeDelay;
+                _drawerShadowHost.StartAnimation("Opacity", shadowFade);
+            }
         }
         catch
         {
