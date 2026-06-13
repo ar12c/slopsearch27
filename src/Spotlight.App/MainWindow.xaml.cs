@@ -53,6 +53,12 @@ public sealed partial class MainWindow : Window
     // not clipped by the (transparent) window bounds.
     private const float ShadowMargin = 40f;
 
+    // Single source of truth for the drawer bloom-open duration. Must match the
+    // morph duration in LiquidGlass.AnimateBloomOpen (passed explicitly below);
+    // the content/shadow fade-in is delayed to 70% of it so it lands as the
+    // surface settles.
+    private const double BloomOpenMs = 360;
+
     public MainViewModel ViewModel { get; }
 
     private readonly IHotkeyService _hotkey;
@@ -461,7 +467,8 @@ public sealed partial class MainWindow : Window
             expandedSize,
             expandedOffset: Vector3.Zero,
             expandedCornerRadius: DrawerCornerRadius,
-            collapsedOffset: new Vector3((DrawerWidth - 18f) / 2f, 0f, 0f));
+            collapsedOffset: new Vector3((DrawerWidth - 18f) / 2f, 0f, 0f),
+            duration: TimeSpan.FromMilliseconds(BloomOpenMs));
 
         AnimateDrawerContentIn();
         _drawerOpen = true;
@@ -528,7 +535,7 @@ public sealed partial class MainWindow : Window
         {
             var visual = ElementCompositionPreview.GetElementVisual(DrawerContent);
             var compositor = visual.Compositor;
-            var delay = TimeSpan.FromMilliseconds(360 * 0.7);
+            var delay = TimeSpan.FromMilliseconds(BloomOpenMs * 0.7);
 
             DrawerContent.Opacity = 0;
             visual.Offset = new Vector3(0f, 4f, 0f);
@@ -667,12 +674,12 @@ public sealed partial class MainWindow : Window
                 break;
 
             case VirtualKey.Up:
-                ViewModel.MoveSelection(-1);
+                MoveSelectionToVisible(-1);
                 e.Handled = true;
                 break;
 
             case VirtualKey.Down:
-                ViewModel.MoveSelection(+1);
+                MoveSelectionToVisible(+1);
                 e.Handled = true;
                 break;
 
@@ -837,6 +844,11 @@ public sealed partial class MainWindow : Window
         }
 
         ApplyCategoryFilter();
+
+        // After (re)filtering, the previously selected cell may now be hidden.
+        // Snap the bound selection onto the first visible row so the highlight —
+        // and Enter/ExecuteDefault — never act on a filtered-out cell.
+        SnapSelectionToFirstVisible();
     }
 
     /// <summary>
@@ -876,6 +888,89 @@ public sealed partial class MainWindow : Window
         return _classifier.Classify(row.App) == _selectedCategory;
     }
 
+    /// <summary>
+    /// View-layer check: is the <see cref="ResultRow"/> at <paramref name="index"/>
+    /// visible under the current category? Used to keep keyboard selection (and
+    /// therefore Enter/ExecuteDefault) on a cell that's actually shown.
+    /// </summary>
+    private bool IsIndexVisibleInCategory(int index)
+    {
+        if (index < 0 || index >= ViewModel.ResultRows.Count)
+        {
+            return false;
+        }
+
+        return IsRowVisibleInCategory(ViewModel.ResultRows[index]);
+    }
+
+    /// <summary>
+    /// Step <see cref="MainViewModel.SelectedIndex"/> by <paramref name="direction"/>
+    /// (±1) to the next row that's <i>visible</i> under the active category,
+    /// skipping cells hidden by the filter. Clamped at the ends: if there is no
+    /// visible row further in that direction, the selection stays put. Keeps
+    /// SelectedIndex (the bound source of truth) on a visible cell.
+    /// </summary>
+    private void MoveSelectionToVisible(int direction)
+    {
+        int count = ViewModel.ResultRows.Count;
+        if (count == 0)
+        {
+            ViewModel.SelectedIndex = -1;
+            return;
+        }
+
+        // From no selection, an arrow key lands on the first visible row.
+        if (ViewModel.SelectedIndex < 0)
+        {
+            int first = FirstVisibleIndex();
+            if (first >= 0)
+            {
+                ViewModel.SelectedIndex = first;
+            }
+            return;
+        }
+
+        for (int i = ViewModel.SelectedIndex + direction; i >= 0 && i < count; i += direction)
+        {
+            if (IsIndexVisibleInCategory(i))
+            {
+                ViewModel.SelectedIndex = i;
+                return;
+            }
+        }
+        // No visible row in that direction: leave the selection where it is.
+    }
+
+    /// <summary>First visible row index under the active category, or -1 if none.</summary>
+    private int FirstVisibleIndex()
+    {
+        for (int i = 0; i < ViewModel.ResultRows.Count; i++)
+        {
+            if (IsIndexVisibleInCategory(i))
+            {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /// <summary>
+    /// Snap <see cref="MainViewModel.SelectedIndex"/> onto the first visible row
+    /// under the active category so the highlight (and Enter) is never left on a
+    /// cell hidden by the filter. Falls to -1 only if nothing is visible (the
+    /// pinned Ask-AI row is always visible, so this normally lands on a real row).
+    /// </summary>
+    private void SnapSelectionToFirstVisible()
+    {
+        if (ViewModel.SelectedIndex >= 0 && IsIndexVisibleInCategory(ViewModel.SelectedIndex))
+        {
+            // Current selection is already visible — keep it.
+            return;
+        }
+
+        ViewModel.SelectedIndex = FirstVisibleIndex();
+    }
+
     // ---------------------------------------------------------------------
     // View-state wiring (driven by ViewModel.State via PropertyChanged)
     // ---------------------------------------------------------------------
@@ -892,7 +987,13 @@ public sealed partial class MainWindow : Window
     {
         // Re-apply the category filter as containers are (re)materialized after a
         // query change. Deferred so the GridView has generated its containers.
-        _dispatcher.TryEnqueue(ApplyCategoryFilter);
+        // Then snap the selection onto a visible row so the highlight (and Enter)
+        // isn't left on a cell hidden by a non-"All" tab.
+        _dispatcher.TryEnqueue(() =>
+        {
+            ApplyCategoryFilter();
+            SnapSelectionToFirstVisible();
+        });
     }
 
     private void OnCitationsChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
