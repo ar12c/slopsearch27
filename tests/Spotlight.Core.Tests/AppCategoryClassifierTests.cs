@@ -1,3 +1,4 @@
+using System.Linq;
 using Spotlight.Core.Indexing;
 using Spotlight.Core.Models;
 using Xunit;
@@ -21,7 +22,10 @@ public sealed class AppCategoryClassifierTests
     [Fact]
     public void Categories_IsStable_AcrossCalls()
     {
-        Assert.Equal(Classifier.Categories, Classifier.Categories);
+        // Two separate instances must expose the same stable category list.
+        var a = new AppCategoryClassifier();
+        var b = new AppCategoryClassifier();
+        Assert.True(a.Categories.SequenceEqual(b.Categories));
     }
 
     [Fact]

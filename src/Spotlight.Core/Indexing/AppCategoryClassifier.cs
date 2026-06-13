@@ -33,7 +33,11 @@ public sealed class AppCategoryClassifier
         new("Developer",
         [
             "visual studio", "vscode", "code", "terminal", "git",
-            "docker", "node", "python", "vim", "intellij", "pycharm",
+            "docker",
+            // NOTE: "node.js"/"nodejs" instead of bare "node" to avoid false-positives
+            // on unrelated names like "Node-RED" or "NodeMCU".
+            "node.js", "nodejs",
+            "python", "vim", "intellij", "pycharm",
             "sdk", "powershell", "wsl", "postman", "insomnia",
             "android studio", "xcode", "sublime text", "atom",
         ]),
@@ -93,12 +97,15 @@ public sealed class AppCategoryClassifier
     // Public API
     // -------------------------------------------------------------------------
 
+    // Pre-built static list — allocated once, shared across all instances (allocation-light).
+    private static readonly IReadOnlyList<string> _categories =
+        Array.AsReadOnly(Definitions.Select(d => d.Name).ToArray());
+
     /// <summary>
     /// Ordered list of category names this classifier can assign.
     /// Does <em>not</em> include <c>"All"</c> — the UI layer prepends that tab.
     /// </summary>
-    public IReadOnlyList<string> Categories { get; } =
-        Array.AsReadOnly(Definitions.Select(d => d.Name).ToArray());
+    public IReadOnlyList<string> Categories => _categories;
 
     /// <summary>
     /// Returns the best-effort category for <paramref name="app"/>, or
@@ -111,12 +118,10 @@ public sealed class AppCategoryClassifier
         if (string.IsNullOrWhiteSpace(app?.DisplayName))
             return null;
 
-        var name = app.DisplayName;
-
         // Build a composite search string: DisplayName + optional exe hint from
         // LaunchTarget / IconRef. This lets, e.g., "code.exe" reinforce Developer
         // even when DisplayName is ambiguous, without being required.
-        var searchText = BuildSearchText(name, app.LaunchTarget, app.IconRef);
+        var searchText = BuildSearchText(app.DisplayName, app.LaunchTarget, app.IconRef);
 
         foreach (var def in Definitions)
         {
@@ -180,5 +185,11 @@ public sealed class AppCategoryClassifier
     // Private record
     // -------------------------------------------------------------------------
 
+    /// <summary>
+    /// Holds a category's display <see cref="Name"/> and the ordered set of
+    /// case-insensitive <see cref="Keywords"/> used to match it. Declaration
+    /// order of <see cref="AppCategoryClassifier.Definitions"/> determines
+    /// first-match-wins priority; more-specific categories must appear first.
+    /// </summary>
     private sealed record CategoryDef(string Name, string[] Keywords);
 }
