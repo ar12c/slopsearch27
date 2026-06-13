@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
+    <RootNamespace>Spotlight.Shell</RootNamespace>
+    <AssemblyName>LiquidSpotlight</AssemblyName>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Platforms>x64;ARM64</Platforms>
+    <UseWPF>false</UseWPF>
+    <UseWindowsForms>false</UseWindowsForms>
+    <!-- Win2D 1.3.2 transitively pulls Microsoft.WindowsAppSDK, whose MrtCore PRI-generation
+         target requires VS MSIX/AppxPackage tooling absent from the standalone .NET SDK.
+         This is an unpackaged win32 app, so disable PRI generation / MSIX tooling. -->
+    <EnableMsixTooling>false</EnableMsixTooling>
+    <WindowsPackageType>None</WindowsPackageType>
+    <AppxGeneratePriEnabled>false</AppxGeneratePriEnabled>
+    <EnableDefaultPriItems>false</EnableDefaultPriItems>
+    <DisableMrtCore>true</DisableMrtCore>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Graphics.Win2D" Version="1.3.2" />
+    <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.0" />
+    <!-- Win2D drags in Microsoft.WindowsAppSDK transitively; its build/buildTransitive
+         targets (MrtCore PRI generation) require VS MSIX tooling that the standalone
+         .NET SDK lacks. Pin it directly and exclude only its MSBuild assets so the
+         runtime/compile assets Win2D needs still flow through. -->
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.6.241114003" ExcludeAssets="build;buildTransitive" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Spotlight.Core\Spotlight.Core.csproj" />
+  </ItemGroup>
+</Project>
