@@ -1,0 +1,39 @@
+<style>
+  .stage{position:relative;background:linear-gradient(135deg,#2f3d4d,#5d5147 48%,#8a7866);border-radius:18px;padding:40px 20px 50px;display:flex;justify-content:center;box-shadow:inset 0 0 80px rgba(0,0,0,.4);min-height:300px}
+  .goo{position:relative;width:340px;filter:url(#goo)}
+  .blob{background:#15151a;position:absolute;left:50%;transform:translateX(-50%)}
+  .b-pill{top:0;width:300px;height:50px;border-radius:25px;z-index:2}
+  /* Just TWO open keyframes: tiny circle at the pill -> full drawer. Every property moves the entire time = no dwell, no "circle then expand". One bloom. */
+  .b-panel{animation:bloom 2.2s cubic-bezier(.2,.7,.3,1) infinite}
+  @keyframes bloom{
+    0%   {top:46px;width:18px;height:18px;border-radius:50%;opacity:.9}   /* circle, fused to pill */
+    23%  {top:60px;width:300px;height:150px;border-radius:24px;opacity:1} /* full drawer — continuous bloom */
+    80%  {top:60px;width:300px;height:150px;border-radius:24px;opacity:1} /* open hold (for viewing) */
+    100% {top:46px;width:18px;height:18px;border-radius:50%;opacity:.9}   /* same curve back */
+  }
+  .content{position:relative;width:340px;z-index:5;pointer-events:none}
+  .pill-c{position:absolute;left:50%;top:0;transform:translateX(-50%);width:300px;height:50px;display:flex;align-items:center;padding:0 20px;gap:10px;box-sizing:border-box}
+  .pill-c .glyph{font-size:16px;background:linear-gradient(90deg,#ff6b6b,#feca57,#48dbfb,#a55eea);-webkit-background-clip:text;background-clip:text;color:transparent;font-weight:700}
+  .pill-c .ph{color:rgba(255,255,255,.65);font-size:15px}
+  .grid-c{position:absolute;left:50%;top:74px;transform:translateX(-50%);width:300px;box-sizing:border-box;padding:10px 14px;display:grid;grid-template-columns:repeat(5,1fr);gap:12px 4px;animation:fadeGrid 2.2s ease-out infinite}
+  @keyframes fadeGrid{0%,17%{opacity:0}25%,80%{opacity:1}87%,100%{opacity:0}}
+  .ic{width:38px;height:38px;border-radius:10px;box-shadow:0 3px 8px rgba(0,0,0,.4),inset 0 1px 0 rgba(255,255,255,.4)}
+  .cap{color:rgba(255,255,255,.55);font-size:13px;text-align:center;margin-top:14px}
+</style>
+
+<svg width="0" height="0" style="position:absolute"><defs><filter id="goo"><feGaussianBlur in="SourceGraphic" stdDeviation="8" result="b"/><feColorMatrix in="b" mode="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 20 -9"/></filter></defs></svg>
+
+<h2>One bloom — circle straight into the drawer, no dwell</h2>
+<p class="subtitle">Only two open keyframes: a tiny circle fused to the pill → the full drawer. Size, position, and corner radius all move together the entire time, so there's no pause or hand-off — it just blooms open. (Looping.)</p>
+
+<div class="stage">
+  <div class="goo"><div class="blob b-pill"></div><div class="blob b-panel"></div></div>
+  <div class="content">
+    <div class="pill-c"><span class="glyph">✦</span><span class="ph">app</span></div>
+    <div class="grid-c">
+      <div class="ic" style="background:linear-gradient(135deg,#fa5,#f33)"></div><div class="ic" style="background:linear-gradient(135deg,#5af,#15c)"></div><div class="ic" style="background:linear-gradient(135deg,#4cf,#27e)"></div><div class="ic" style="background:linear-gradient(135deg,#fc5,#f80)"></div><div class="ic" style="background:linear-gradient(135deg,#7d7,#2a2)"></div><div class="ic" style="background:linear-gradient(135deg,#aaa,#666)"></div><div class="ic" style="background:linear-gradient(135deg,#e7e,#a3a)"></div><div class="ic" style="background:linear-gradient(135deg,#fd6,#f93)"></div><div class="ic" style="background:linear-gradient(135deg,#6cf,#06a)"></div><div class="ic" style="background:linear-gradient(135deg,#ccc,#888)"></div>
+    </div>
+  </div>
+</div>
+<p class="cap">circle ⟶ drawer in one uninterrupted bloom (~0.4s)</p>
+<p class="subtitle" style="text-align:center;margin-top:16px">This the one? Reply and I'll write the spec.</p>

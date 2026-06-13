@@ -1,0 +1,86 @@
+<style>
+  .stage {
+    background:
+      radial-gradient(circle at 30% 25%, rgba(255,255,255,.10), transparent 40%),
+      linear-gradient(135deg,#2f3d4d 0%,#5d5147 48%,#8a7866 100%);
+    border-radius: 18px; padding: 44px 32px; margin: 12px 0 24px;
+    display:flex; flex-direction:column; align-items:center; gap:18px;
+    box-shadow: inset 0 0 90px rgba(0,0,0,.4);
+  }
+  /* ---- shared liquid-glass material ---- */
+  .glass{
+    position:relative;
+    background:
+      linear-gradient(180deg, rgba(40,40,46,.55), rgba(14,14,18,.62));
+    backdrop-filter: blur(34px) saturate(160%);
+    border:1px solid rgba(255,255,255,.10);
+    box-shadow:
+      0 24px 60px rgba(0,0,0,.5),
+      inset 0 1px 0 rgba(255,255,255,.28),     /* top specular */
+      inset 0 -1px 0 rgba(0,0,0,.35),          /* bottom shade */
+      inset 0 0 26px rgba(255,255,255,.04);    /* inner glow */
+    overflow:hidden;
+  }
+  /* moving sheen / refraction streak */
+  .glass::before{
+    content:""; position:absolute; inset:0;
+    background: linear-gradient(115deg, transparent 30%, rgba(255,255,255,.14) 47%, rgba(255,255,255,.02) 52%, transparent 70%);
+    pointer-events:none;
+  }
+  .pill{
+    width: 420px; max-width:100%; height: 58px; border-radius:29px;
+    display:flex; align-items:center; padding:0 22px; gap:12px;
+  }
+  .pill .glyph{font-size:18px;background:linear-gradient(90deg,#ff6b6b,#feca57,#48dbfb,#a55eea);-webkit-background-clip:text;background-clip:text;color:transparent;font-weight:700}
+  .pill .ph{color:rgba(255,255,255,.6);font-size:17px;flex:1}
+  .pill .mic{color:rgba(255,255,255,.6);font-size:16px}
+  .gap{height:14px}
+  .panel{ width: 460px; max-width:100%; border-radius:24px; }
+  .panel .tabs{display:flex;gap:7px;padding:16px 16px 4px;flex-wrap:wrap}
+  .tab{font-size:11px;color:rgba(255,255,255,.6);padding:5px 11px;border-radius:13px}
+  .tab.on{background:rgba(255,255,255,.18);color:#fff;box-shadow:inset 0 1px 0 rgba(255,255,255,.3)}
+  .grid{display:grid;grid-template-columns:repeat(5,1fr);gap:16px 6px;padding:14px 16px 22px;position:relative}
+  .app{display:flex;flex-direction:column;align-items:center;gap:6px}
+  .ico{width:44px;height:44px;border-radius:11px;box-shadow:0 4px 10px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.4)}
+  .app span{font-size:10px;color:rgba(255,255,255,.85);text-align:center}
+  .cap{color:rgba(255,255,255,.5);font-size:12px;text-align:center;margin:-6px 0 6px}
+</style>
+
+<h2>Disconnected glass surfaces + narrower pill</h2>
+<p class="subtitle">The pill and the panel are now separate floating sheets of liquid glass with a gap between them. Custom <code>Windows.UI.Composition</code> material — layered blur, saturation boost, top specular highlight, and a refraction sheen.</p>
+
+<div class="label">Apps — pill detached from app grid</div>
+<div class="stage">
+  <div class="glass pill"><span class="glyph">✦</span><span class="ph">app</span><span class="mic">🎤</span></div>
+  <div class="gap"></div>
+  <div class="glass panel">
+    <div class="tabs"><div class="tab on">All</div><div class="tab">Productivity</div><div class="tab">Creativity</div><div class="tab">Utilities</div><div class="tab">Developer</div></div>
+    <div class="grid">
+      <div class="app"><div class="ico" style="background:linear-gradient(135deg,#fa5,#f33)"></div><span>Music</span></div>
+      <div class="app"><div class="ico" style="background:linear-gradient(135deg,#5af,#15c)"></div><span>App Store</span></div>
+      <div class="app"><div class="ico" style="background:linear-gradient(135deg,#4cf,#27e)"></div><span>Photoshop</span></div>
+      <div class="app"><div class="ico" style="background:linear-gradient(135deg,#fc5,#f80)"></div><span>Calendar</span></div>
+      <div class="app"><div class="ico" style="background:linear-gradient(135deg,#7d7,#2a2)"></div><span>Notes</span></div>
+      <div class="app"><div class="ico" style="background:linear-gradient(135deg,#aaa,#666)"></div><span>Settings</span></div>
+      <div class="app"><div class="ico" style="background:linear-gradient(135deg,#e7e,#a3a)"></div><span>Calculator</span></div>
+      <div class="app"><div class="ico" style="background:linear-gradient(135deg,#fd6,#f93)"></div><span>Books</span></div>
+      <div class="app"><div class="ico" style="background:linear-gradient(135deg,#6cf,#06a)"></div><span>Arc</span></div>
+      <div class="app"><div class="ico" style="background:linear-gradient(135deg,#ccc,#888)"></div><span>Clock</span></div>
+    </div>
+  </div>
+</div>
+<p class="cap">Pill · gap · separate app-grid sheet</p>
+
+<div class="label">Ask AI — pill detached from answer card</div>
+<div class="stage">
+  <div class="glass pill"><span class="glyph">✦</span><span class="ph">how tall is mount everest?</span><span class="mic">⋯</span></div>
+  <div class="gap"></div>
+  <div class="glass panel" style="padding:20px 22px">
+    <div style="color:rgba(255,255,255,.92);font-size:14px;line-height:1.55">
+      Mount Everest stands <b>8,849 m (29,032 ft)</b> above sea level — Earth's highest peak.<span style="display:inline-block;width:2px;height:15px;background:#fff;margin-left:3px;vertical-align:-3px"></span>
+      <div style="margin-top:14px;font-size:11px;color:rgba(255,255,255,.45)">SOURCES</div>
+      <div style="display:flex;gap:10px;margin-top:5px"><span style="font-size:12px;color:#7cc4ff">britannica.com</span><span style="font-size:12px;color:#7cc4ff">natgeo.com</span></div>
+    </div>
+  </div>
+</div>
+<p class="cap">Pill · gap · separate answer sheet</p>

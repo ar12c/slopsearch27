@@ -1,0 +1,54 @@
+<style>
+  .stage{position:relative;background:linear-gradient(135deg,#2f3d4d,#5d5147 48%,#8a7866);border-radius:18px;padding:40px 20px 50px;display:flex;justify-content:center;box-shadow:inset 0 0 80px rgba(0,0,0,.4);min-height:300px}
+  .goo{position:relative;width:340px;filter:url(#goo)}
+  .blob{background:#15151a;position:absolute;left:50%;transform:translateX(-50%)}
+  .b-pill{top:0;width:300px;height:50px;border-radius:25px;z-index:2}
+  /* panel: born as a small circle from the pill's belly, then grows to the rounded grid */
+  .b-panel{animation:grow 3.4s cubic-bezier(.34,1.3,.5,1) infinite}
+  @keyframes grow{
+    0%,12%{top:34px;width:16px;height:16px;border-radius:50%;opacity:.95}     /* fused nub */
+    24%{top:60px;width:40px;height:40px;border-radius:50%}                      /* droplet splits, still a circle */
+    30%{top:60px;width:46px;height:46px;border-radius:50%}                      /* little spring settle */
+    46%{top:60px;width:300px;height:150px;border-radius:24px}                   /* gradually expands into the panel */
+    70%{top:60px;width:300px;height:150px;border-radius:24px}
+    84%{top:60px;width:40px;height:40px;border-radius:50%}                      /* collapses back to circle */
+    92%,100%{top:34px;width:16px;height:16px;border-radius:50%;opacity:.95}     /* re-absorbs */
+  }
+  .content{position:relative;width:340px;z-index:5;pointer-events:none}
+  .pill-c{position:absolute;left:50%;top:0;transform:translateX(-50%);width:300px;height:50px;display:flex;align-items:center;padding:0 20px;gap:10px;box-sizing:border-box}
+  .pill-c .glyph{font-size:16px;background:linear-gradient(90deg,#ff6b6b,#feca57,#48dbfb,#a55eea);-webkit-background-clip:text;background-clip:text;color:transparent;font-weight:700}
+  .pill-c .ph{color:rgba(255,255,255,.65);font-size:15px}
+  .grid-c{position:absolute;left:50%;top:74px;transform:translateX(-50%);width:300px;box-sizing:border-box;padding:10px 14px;display:grid;grid-template-columns:repeat(5,1fr);gap:12px 4px;animation:fadeGrid 3.4s ease infinite}
+  @keyframes fadeGrid{0%,44%{opacity:0}54%,70%{opacity:1}80%,100%{opacity:0}}
+  .ic{width:38px;height:38px;border-radius:10px;box-shadow:0 3px 8px rgba(0,0,0,.4),inset 0 1px 0 rgba(255,255,255,.4)}
+  .cap{color:rgba(255,255,255,.55);font-size:13px;text-align:center;margin-top:14px}
+</style>
+
+<svg width="0" height="0" style="position:absolute"><defs><filter id="goo"><feGaussianBlur in="SourceGraphic" stdDeviation="8" result="b"/><feColorMatrix in="b" mode="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 20 -9"/></filter></defs></svg>
+
+<h2>Circle first → gradually expands into the grid</h2>
+<p class="subtitle">A droplet buds from the pill's belly as a <b>small circle</b>, splits off, then <b>gradually grows</b> from circle → rounded rectangle as the app grid. Icons fade in once it's open. Re-absorbs on dismiss. (Looping.)</p>
+
+<div class="stage">
+  <div class="goo">
+    <div class="blob b-pill"></div>
+    <div class="blob b-panel"></div>
+  </div>
+  <div class="content">
+    <div class="pill-c"><span class="glyph">✦</span><span class="ph">app</span></div>
+    <div class="grid-c">
+      <div class="ic" style="background:linear-gradient(135deg,#fa5,#f33)"></div>
+      <div class="ic" style="background:linear-gradient(135deg,#5af,#15c)"></div>
+      <div class="ic" style="background:linear-gradient(135deg,#4cf,#27e)"></div>
+      <div class="ic" style="background:linear-gradient(135deg,#fc5,#f80)"></div>
+      <div class="ic" style="background:linear-gradient(135deg,#7d7,#2a2)"></div>
+      <div class="ic" style="background:linear-gradient(135deg,#aaa,#666)"></div>
+      <div class="ic" style="background:linear-gradient(135deg,#e7e,#a3a)"></div>
+      <div class="ic" style="background:linear-gradient(135deg,#fd6,#f93)"></div>
+      <div class="ic" style="background:linear-gradient(135deg,#6cf,#06a)"></div>
+      <div class="ic" style="background:linear-gradient(135deg,#ccc,#888)"></div>
+    </div>
+  </div>
+</div>
+<p class="cap">circle nub · splits · grows into panel · icons fade in</p>
+<p class="subtitle" style="text-align:center;margin-top:16px">Right? Reply and I'll write the spec.</p>

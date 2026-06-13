@@ -1,0 +1,41 @@
+<style>
+  .stage{background:linear-gradient(135deg,#2f3d4d,#5d5147 48%,#8a7866);border-radius:18px;padding:28px 20px;display:flex;flex-direction:column;align-items:center;gap:8px;box-shadow:inset 0 0 70px rgba(0,0,0,.4);min-height:200px;justify-content:center}
+  .glass{position:relative;background:linear-gradient(180deg,rgba(40,40,46,.55),rgba(14,14,18,.62));backdrop-filter:blur(30px) saturate(160%);border:1px solid rgba(255,255,255,.10);box-shadow:0 20px 50px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.28);overflow:hidden}
+  .pill{width:300px;height:50px;border-radius:25px;display:flex;align-items:center;padding:0 20px;gap:10px}
+  .pill .glyph{font-size:16px;background:linear-gradient(90deg,#ff6b6b,#feca57,#48dbfb,#a55eea);-webkit-background-clip:text;background-clip:text;color:transparent;font-weight:700}
+  .pill .ph{color:rgba(255,255,255,.6);font-size:15px}
+  .panel{width:340px;border-radius:18px;margin-top:6px;padding:14px;color:rgba(255,255,255,.8);font-size:12px}
+  .demo{transform-origin:center top}
+  /* A subtle */
+  .a .demo{animation:aSub 2.6s ease-in-out infinite}
+  @keyframes aSub{0%,8%{opacity:0;transform:translateY(-6px) scale(.98)}22%,72%{opacity:1;transform:none}90%,100%{opacity:0;transform:translateY(-6px) scale(.98)}}
+  .a .panel{animation:aPanel 2.6s ease-in-out infinite}
+  @keyframes aPanel{0%,16%{opacity:0;transform:translateY(-8px)}30%,72%{opacity:1;transform:none}90%,100%{opacity:0}}
+  /* B spring */
+  .b .demo{animation:bSpring 2.6s infinite}
+  @keyframes bSpring{0%,6%{opacity:0;transform:scale(.8)}18%{opacity:1;transform:scale(1.06)}26%{transform:scale(.98)}32%,72%{transform:scale(1)}90%,100%{opacity:0;transform:scale(.8)}}
+  .b .panel{animation:bPanel 2.6s cubic-bezier(.2,1.4,.3,1) infinite}
+  @keyframes bPanel{0%,18%{opacity:0;transform:translateY(-14px) scale(.96)}34%,72%{opacity:1;transform:none}90%,100%{opacity:0}}
+  /* C liquid */
+  .c .demo{animation:cLiq 3s ease-in-out infinite}
+  @keyframes cLiq{0%,6%{opacity:0;transform:scale(.6);border-radius:25px;filter:blur(6px)}20%{opacity:1;transform:scale(1.04);filter:blur(0)}30%,70%{transform:scale(1)}88%,100%{opacity:0;transform:scale(.6);filter:blur(6px)}}
+  .c .panel{animation:cPanel 3s ease-in-out infinite;transform-origin:center top}
+  @keyframes cPanel{0%,22%{opacity:0;transform:translateY(-10px) scaleY(.4);filter:blur(4px)}40%,70%{opacity:1;transform:none;filter:blur(0)}88%,100%{opacity:0;filter:blur(4px)}}
+  .c .demo .glyph,.c .panel{}
+  .cap{color:rgba(255,255,255,.55);font-size:12px;text-align:center;margin-top:2px}
+</style>
+
+<h2>How lively should the animations be?</h2>
+<p class="subtitle">Same summon→expand motion at three intensities (looping). All built with Composition spring/keyframe animations + a glass blur-in. Click your pick.</p>
+
+<div class="options" style="margin-bottom:18px">
+  <div class="option" data-choice="subtle" onclick="toggleSelect(this)"><div class="letter">A</div><div class="content"><h3>Subtle &amp; fast</h3><p>Quick fade + tiny scale/slide. ~180ms. Calm, gets out of the way.</p></div></div>
+  <div class="option" data-choice="spring" onclick="toggleSelect(this)"><div class="letter">B</div><div class="content"><h3>Springy (recommended)</h3><p>Bouncy overshoot on the pill, panel springs down. Playful but crisp — closest to macOS.</p></div></div>
+  <div class="option" data-choice="liquid" onclick="toggleSelect(this)"><div class="letter">C</div><div class="content"><h3>Liquid / dramatic</h3><p>Blur-in, scale-up, panel "unfolds" with a blur wipe. Showy, slowest.</p></div></div>
+</div>
+
+<div style="display:flex;gap:14px;flex-wrap:wrap">
+  <div style="flex:1;min-width:220px"><div class="cap">A · Subtle</div><div class="stage a"><div class="glass pill demo"><span class="glyph">✦</span><span class="ph">Search or Ask</span></div><div class="glass panel">App grid appears…</div></div></div>
+  <div style="flex:1;min-width:220px"><div class="cap">B · Springy</div><div class="stage b"><div class="glass pill demo"><span class="glyph">✦</span><span class="ph">Search or Ask</span></div><div class="glass panel">App grid appears…</div></div></div>
+  <div style="flex:1;min-width:220px"><div class="cap">C · Liquid</div><div class="stage c"><div class="glass pill demo"><span class="glyph">✦</span><span class="ph">Search or Ask</span></div><div class="glass panel">App grid appears…</div></div></div>
+</div>

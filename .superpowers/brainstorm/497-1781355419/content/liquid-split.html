@@ -1,0 +1,57 @@
+<style>
+  .stage{position:relative;background:linear-gradient(135deg,#2f3d4d,#5d5147 48%,#8a7866);border-radius:18px;padding:40px 20px 50px;display:flex;justify-content:center;box-shadow:inset 0 0 80px rgba(0,0,0,.4);min-height:300px}
+  .goo{position:relative;width:340px;filter:url(#goo)}
+  /* the merged liquid body: pill + panel share one fill so the goo filter bridges them */
+  .blob{background:#15151a;position:absolute;left:50%;transform:translateX(-50%)}
+  .b-pill{top:0;width:300px;height:50px;border-radius:25px;z-index:2}
+  .b-panel{top:30px;width:300px;height:150px;border-radius:24px;animation:split 3.2s cubic-bezier(.34,1.4,.5,1) infinite}
+  @keyframes split{
+    0%,10%{top:30px;height:30px;opacity:.9}          /* fused into the pill */
+    28%{top:62px;height:150px}                         /* springs down, liquid bridge stretches then snaps */
+    32%{top:60px;height:150px}
+    70%{top:62px;height:150px;opacity:1}
+    88%,100%{top:30px;height:30px;opacity:.9}          /* re-absorbs */
+  }
+  /* crisp content layer sits ABOVE the goo (no filter) and fades with the snap */
+  .content{position:relative;width:340px;z-index:5;pointer-events:none}
+  .pill-c{position:absolute;left:50%;top:0;transform:translateX(-50%);width:300px;height:50px;display:flex;align-items:center;padding:0 20px;gap:10px;box-sizing:border-box}
+  .pill-c .glyph{font-size:16px;background:linear-gradient(90deg,#ff6b6b,#feca57,#48dbfb,#a55eea);-webkit-background-clip:text;background-clip:text;color:transparent;font-weight:700}
+  .pill-c .ph{color:rgba(255,255,255,.65);font-size:15px}
+  .grid-c{position:absolute;left:50%;top:74px;transform:translateX(-50%);width:300px;box-sizing:border-box;padding:10px 14px;display:grid;grid-template-columns:repeat(5,1fr);gap:12px 4px;animation:fadeGrid 3.2s ease infinite}
+  @keyframes fadeGrid{0%,30%{opacity:0}42%,70%{opacity:1}84%,100%{opacity:0}}
+  .ic{width:38px;height:38px;border-radius:10px;box-shadow:0 3px 8px rgba(0,0,0,.4),inset 0 1px 0 rgba(255,255,255,.4)}
+  /* glass sheen overlay on the blob */
+  .sheen{position:absolute;inset:0;border-radius:24px;box-shadow:inset 0 1px 0 rgba(255,255,255,.25);pointer-events:none}
+  .cap{color:rgba(255,255,255,.55);font-size:13px;text-align:center;margin-top:14px}
+</style>
+
+<svg width="0" height="0" style="position:absolute">
+  <defs><filter id="goo"><feGaussianBlur in="SourceGraphic" stdDeviation="8" result="b"/><feColorMatrix in="b" mode="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 20 -9" result="g"/><feBlend in="SourceGraphic" in2="g"/></filter></defs>
+</svg>
+
+<h2>Liquid split — app grid emerges out of the pill</h2>
+<p class="subtitle">Springy timing (B) + the panel <b>detaches from the bottom of the spotlight bar like a droplet of liquid glass</b>, a bridge stretches and snaps, then it settles below with a small gap. App icons fade in crisp on top. (Looping.)</p>
+
+<div class="stage">
+  <div class="goo">
+    <div class="blob b-pill"></div>
+    <div class="blob b-panel"></div>
+  </div>
+  <div class="content">
+    <div class="pill-c"><span class="glyph">✦</span><span class="ph">app</span></div>
+    <div class="grid-c">
+      <div class="ic" style="background:linear-gradient(135deg,#fa5,#f33)"></div>
+      <div class="ic" style="background:linear-gradient(135deg,#5af,#15c)"></div>
+      <div class="ic" style="background:linear-gradient(135deg,#4cf,#27e)"></div>
+      <div class="ic" style="background:linear-gradient(135deg,#fc5,#f80)"></div>
+      <div class="ic" style="background:linear-gradient(135deg,#7d7,#2a2)"></div>
+      <div class="ic" style="background:linear-gradient(135deg,#aaa,#666)"></div>
+      <div class="ic" style="background:linear-gradient(135deg,#e7e,#a3a)"></div>
+      <div class="ic" style="background:linear-gradient(135deg,#fd6,#f93)"></div>
+      <div class="ic" style="background:linear-gradient(135deg,#6cf,#06a)"></div>
+      <div class="ic" style="background:linear-gradient(135deg,#ccc,#888)"></div>
+    </div>
+  </div>
+</div>
+<p class="cap">Pill stays put · panel splits off below and re-absorbs on dismiss</p>
+<p class="subtitle" style="text-align:center;margin-top:18px">If this is the effect, reply and I'll write the spec. (Heads-up: the gooey merge is the trickiest part to do natively — I'll detail the Composition blur+threshold approach and its limits in the doc.)</p>

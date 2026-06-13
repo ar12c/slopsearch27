@@ -1,0 +1,86 @@
+<style>
+  .stage {
+    background: linear-gradient(135deg,#3a4a5a 0%,#6b5d52 45%,#8a7a68 100%);
+    border-radius: 18px; padding: 48px 32px; margin: 12px 0 28px;
+    display:flex; flex-direction:column; align-items:center; gap:30px;
+    box-shadow: inset 0 0 80px rgba(0,0,0,.35);
+  }
+  .pill {
+    width: 560px; max-width:100%; height: 64px; border-radius: 34px;
+    background: linear-gradient(180deg, rgba(28,28,30,.78), rgba(10,10,12,.72));
+    backdrop-filter: blur(40px); display:flex; align-items:center;
+    padding: 0 26px; gap:14px;
+    border:1px solid rgba(255,255,255,.14);
+    box-shadow: 0 20px 50px rgba(0,0,0,.45), inset 0 1px 0 rgba(255,255,255,.18);
+  }
+  .pill .glyph{font-size:20px;background:linear-gradient(90deg,#ff6b6b,#feca57,#48dbfb,#a55eea);-webkit-background-clip:text;background-clip:text;color:transparent;font-weight:700}
+  .pill .ph{color:rgba(255,255,255,.55);font-size:19px;flex:1}
+  .pill .mic{color:rgba(255,255,255,.6);font-size:18px}
+  .panel{
+    width: 620px; max-width:100%; border-radius: 26px; overflow:hidden;
+    background: linear-gradient(180deg, rgba(30,30,34,.72), rgba(16,16,20,.68));
+    backdrop-filter: blur(50px); border:1px solid rgba(255,255,255,.12);
+    box-shadow: 0 30px 70px rgba(0,0,0,.5), inset 0 1px 0 rgba(255,255,255,.16);
+  }
+  .panel .bar{display:flex;align-items:center;gap:14px;padding:18px 24px;border-bottom:1px solid rgba(255,255,255,.08)}
+  .panel .bar .ph{color:#fff;font-size:19px;flex:1}
+  .tabs{display:flex;gap:8px;padding:14px 18px 6px;flex-wrap:wrap}
+  .tab{font-size:12px;color:rgba(255,255,255,.6);padding:6px 12px;border-radius:14px}
+  .tab.on{background:rgba(255,255,255,.16);color:#fff}
+  .grid{display:grid;grid-template-columns:repeat(6,1fr);gap:14px 8px;padding:16px 18px 24px}
+  .app{display:flex;flex-direction:column;align-items:center;gap:6px}
+  .ico{width:46px;height:46px;border-radius:12px;box-shadow:0 4px 10px rgba(0,0,0,.3)}
+  .app span{font-size:10px;color:rgba(255,255,255,.8);text-align:center}
+  .cap{color:rgba(255,255,255,.55);font-size:13px;text-align:center;margin-top:-10px}
+</style>
+
+<h2>The core concept — does this match what you want?</h2>
+<p class="subtitle">macOS 27 Spotlight style: a clean pill at rest that expands into a dropdown panel as you type. No window chrome, no permanent layout.</p>
+
+<div class="label">State 1 · At rest (collapsed)</div>
+<div class="stage">
+  <div class="pill">
+    <span class="glyph">✦</span>
+    <span class="ph">Search or Ask</span>
+    <span class="mic">🎤</span>
+  </div>
+</div>
+<p class="cap">Just a floating pill. Nothing else on screen.</p>
+
+<div class="label">State 2 · Typing → app search expands downward</div>
+<div class="stage">
+  <div class="panel">
+    <div class="bar"><span class="glyph">✦</span><span class="ph">app</span><span class="mic">⋯</span></div>
+    <div class="tabs">
+      <div class="tab on">All</div><div class="tab">Productivity</div><div class="tab">Creativity</div><div class="tab">Utilities</div><div class="tab">Developer</div>
+    </div>
+    <div class="grid">
+      <div class="app"><div class="ico" style="background:linear-gradient(135deg,#fa5,#f33)"></div><span>Music</span></div>
+      <div class="app"><div class="ico" style="background:linear-gradient(135deg,#5af,#15c)"></div><span>App Store</span></div>
+      <div class="app"><div class="ico" style="background:linear-gradient(135deg,#4cf,#27e)"></div><span>Photoshop</span></div>
+      <div class="app"><div class="ico" style="background:linear-gradient(135deg,#fc5,#f80)"></div><span>Calendar</span></div>
+      <div class="app"><div class="ico" style="background:linear-gradient(135deg,#7d7,#2a2)"></div><span>Notes</span></div>
+      <div class="app"><div class="ico" style="background:linear-gradient(135deg,#aaa,#666)"></div><span>Settings</span></div>
+      <div class="app"><div class="ico" style="background:linear-gradient(135deg,#e7e,#a3a)"></div><span>Calculator</span></div>
+      <div class="app"><div class="ico" style="background:linear-gradient(135deg,#fd6,#f93)"></div><span>Books</span></div>
+      <div class="app"><div class="ico" style="background:linear-gradient(135deg,#6cf,#06a)"></div><span>Arc</span></div>
+      <div class="app"><div class="ico" style="background:linear-gradient(135deg,#ccc,#888)"></div><span>Clock</span></div>
+      <div class="app"><div class="ico" style="background:linear-gradient(135deg,#b9f,#63c)"></div><span>Codex</span></div>
+      <div class="app"><div class="ico" style="background:linear-gradient(135deg,#f88,#c44)"></div><span>Chess</span></div>
+    </div>
+  </div>
+</div>
+<p class="cap">Category tabs + app icon grid, like your macOS reference.</p>
+
+<div class="label">State 3 · A question → Ask AI answer panel</div>
+<div class="stage">
+  <div class="panel">
+    <div class="bar"><span class="glyph">✦</span><span class="ph">how tall is mount everest?</span><span class="mic">⋯</span></div>
+    <div style="padding:20px 24px;color:rgba(255,255,255,.9);font-size:15px;line-height:1.5">
+      Mount Everest stands <b>8,849 m (29,032 ft)</b> above sea level, making it Earth's highest mountain above sea level.<span style="display:inline-block;width:2px;height:16px;background:#fff;margin-left:3px;vertical-align:-3px"></span>
+      <div style="margin-top:16px;font-size:12px;color:rgba(255,255,255,.5)">SOURCES</div>
+      <div style="display:flex;gap:8px;margin-top:6px"><span style="font-size:12px;color:#7cc4ff">britannica.com</span><span style="font-size:12px;color:#7cc4ff">nationalgeographic.com</span></div>
+    </div>
+  </div>
+</div>
+<p class="cap">Streaming AI answer with web-search citations (you already have this engine).</p>

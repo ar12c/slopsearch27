@@ -1,0 +1,118 @@
+<h2>Liquid glass — pick the edge / light character</h2>
+<p class="subtitle">Same search pill, same desktop behind it. The blur is real (browser backdrop-filter). Focus on the <b>edges</b> — that's where "light bending" lives. In the real app this rides on top of a frosted Acrylic window.</p>
+
+<style>
+.gx-grid { display:grid; grid-template-columns:repeat(3,1fr); gap:18px; margin-top:10px; }
+@media (max-width:1100px){ .gx-grid{ grid-template-columns:1fr; } }
+
+.gx-card { border-radius:16px; overflow:hidden; cursor:pointer; border:2px solid transparent; transition:border-color .15s, transform .15s; }
+.gx-card:hover { transform:translateY(-2px); }
+.option.selected .gx-card, .gx-card.selected { border-color:#7aa2ff; }
+
+/* Busy "desktop" so blur + edge bending are visible */
+.gx-desk {
+  position:relative; height:230px; padding:0; overflow:hidden;
+  background:
+    radial-gradient(circle at 18% 22%, #ff7a59 0, transparent 38%),
+    radial-gradient(circle at 82% 28%, #7c5cff 0, transparent 42%),
+    radial-gradient(circle at 30% 88%, #19c2a8 0, transparent 40%),
+    radial-gradient(circle at 78% 80%, #ffd166 0, transparent 38%),
+    linear-gradient(135deg,#1b2030,#0c0e16);
+}
+.gx-desk::before { /* thin grid lines to reveal refraction at edges */
+  content:""; position:absolute; inset:0;
+  background-image:linear-gradient(rgba(255,255,255,.10) 1px,transparent 1px),
+                   linear-gradient(90deg,rgba(255,255,255,.10) 1px,transparent 1px);
+  background-size:26px 26px;
+}
+.gx-win { position:absolute; left:14px; top:120px; width:160px; height:92px; border-radius:8px;
+  background:rgba(255,255,255,.10); border:1px solid rgba(255,255,255,.18); }
+.gx-txt { position:absolute; right:16px; top:24px; width:150px; color:rgba(255,255,255,.55);
+  font:12px/1.5 -apple-system,'Segoe UI',sans-serif; }
+
+/* The pill (centered) */
+.gx-pill {
+  position:absolute; left:7%; right:7%; top:50%; transform:translateY(-50%);
+  height:54px; border-radius:27px; display:flex; align-items:center; gap:12px; padding:0 18px;
+  color:#f3f3f5; font:16px/1 -apple-system,'Segoe UI',sans-serif;
+}
+.gx-pill .ico { opacity:.85; font-size:17px; }
+.gx-pill .ph  { flex:1; opacity:.82; }
+.gx-pill .rt  { opacity:.7; font-size:15px; }
+
+/* A — Frosted Acrylic (baseline) */
+.gx-a {
+  backdrop-filter:blur(22px) saturate(1.3); -webkit-backdrop-filter:blur(22px) saturate(1.3);
+  background:rgba(26,26,30,.42);
+  border:1px solid rgba(255,255,255,.12);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.22), 0 10px 28px rgba(0,0,0,.45);
+}
+/* B — Liquid glass: specular + edge lensing (recommended) */
+.gx-b {
+  backdrop-filter:blur(15px) saturate(1.7) brightness(1.05); -webkit-backdrop-filter:blur(15px) saturate(1.7) brightness(1.05);
+  background:linear-gradient(180deg,rgba(255,255,255,.13),rgba(18,18,22,.30));
+  border:1px solid rgba(255,255,255,.16);
+  box-shadow:
+    inset 0 1.6px .5px rgba(255,255,255,.6),
+    inset 0 -1px 1px rgba(255,255,255,.10),
+    inset 1px 0 1px rgba(255,255,255,.10),
+    inset -1px 0 1px rgba(255,255,255,.10),
+    inset 0 0 22px rgba(255,255,255,.05),
+    0 14px 34px rgba(0,0,0,.5);
+}
+.gx-b::after { /* bright refractive edge ring */
+  content:""; position:absolute; inset:0; border-radius:inherit; pointer-events:none;
+  background:linear-gradient(180deg,rgba(255,255,255,.30),transparent 30%);
+  -webkit-mask:linear-gradient(#000,#000) content-box, linear-gradient(#000,#000);
+  -webkit-mask-composite:xor; mask-composite:exclude; padding:1.5px;
+}
+/* C — Heavy refraction + chromatic fringe */
+.gx-c {
+  backdrop-filter:blur(10px) saturate(2) contrast(1.06); -webkit-backdrop-filter:blur(10px) saturate(2) contrast(1.06);
+  background:linear-gradient(180deg,rgba(255,255,255,.10),rgba(16,16,22,.26));
+  border:1px solid rgba(255,255,255,.14);
+  box-shadow:
+    inset 1.5px 1.5px 0 rgba(255,90,130,.45),
+    inset -1.5px -1.5px 0 rgba(90,165,255,.45),
+    inset 0 2px 1px rgba(255,255,255,.5),
+    0 0 0 1px rgba(255,120,160,.12),
+    0 14px 34px rgba(0,0,0,.5);
+}
+</style>
+
+<div class="gx-grid">
+  <div class="option" data-choice="a" onclick="toggleSelect(this)" style="padding:0;border:none;background:none">
+    <div class="gx-card">
+      <div class="gx-desk">
+        <div class="gx-win"></div>
+        <div class="gx-txt">finder · documents · projects · 2026</div>
+        <div class="gx-pill gx-a"><span class="ico">&#128269;</span><span class="ph">Search or Ask AI</span><span class="rt">&#127908; &#9881;</span></div>
+      </div>
+      <div class="card-body"><h3>A · Frosted Acrylic</h3><p>Clean, calm, macOS-like. Soft top rim only. Most subtle.</p></div>
+    </div>
+  </div>
+
+  <div class="option" data-choice="b" onclick="toggleSelect(this)" style="padding:0;border:none;background:none">
+    <div class="gx-card">
+      <div class="gx-desk">
+        <div class="gx-win"></div>
+        <div class="gx-txt">finder · documents · projects · 2026</div>
+        <div class="gx-pill gx-b"><span class="ico">&#128269;</span><span class="ph">Search or Ask AI</span><span class="rt">&#127908; &#9881;</span></div>
+      </div>
+      <div class="card-body"><h3>B · Specular + edge lensing &nbsp;<small style="color:#7aa2ff">(recommended)</small></h3><p>Bright top specular, a crisp refractive rim, faint inner glow. Reads as real glass without going gaudy.</p></div>
+    </div>
+  </div>
+
+  <div class="option" data-choice="c" onclick="toggleSelect(this)" style="padding:0;border:none;background:none">
+    <div class="gx-card">
+      <div class="gx-desk">
+        <div class="gx-win"></div>
+        <div class="gx-txt">finder · documents · projects · 2026</div>
+        <div class="gx-pill gx-c"><span class="ico">&#128269;</span><span class="ph">Search or Ask AI</span><span class="rt">&#127908; &#9881;</span></div>
+      </div>
+      <div class="card-body"><h3>C · Heavy refraction + chromatic</h3><p>Pronounced lensing with a red/blue edge fringe. Dramatic, more "sci-fi" than Apple.</p></div>
+    </div>
+  </div>
+</div>
+
+<p class="subtitle" style="margin-top:16px">Click the one that matches what you're picturing (or tell me in the terminal). We can also dial any of these warmer/cooler or stronger/softer.</p>
