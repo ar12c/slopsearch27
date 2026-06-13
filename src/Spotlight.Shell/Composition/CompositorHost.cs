@@ -95,9 +95,13 @@ internal sealed class CompositorHost : IDisposable
                 $"RegisterClassEx failed, GetLastError={Marshal.GetLastWin32Error()}");
         Log($"Window class registered, atom={atom}.");
 
-        // Center on a notional 1920x1080; exact placement is irrelevant for the spike.
-        int x = (1920 - width) / 2;
-        int y = 200;
+        // Center horizontally on the primary monitor; sit in the upper third like Spotlight.
+        // Physical pixels (the process is Per-Monitor-V2 DPI-aware) so this matches the WGC
+        // capture coordinate space the refraction crop is computed in.
+        int screenW = Win32.GetSystemMetrics(Win32.SM_CXSCREEN);
+        int screenH = Win32.GetSystemMetrics(Win32.SM_CYSCREEN);
+        int x = (screenW - width) / 2;
+        int y = screenH / 5;
 
         int exStyle = Win32.WS_EX_NOREDIRECTIONBITMAP | Win32.WS_EX_TOPMOST | Win32.WS_EX_TOOLWINDOW;
         int style = Win32.WS_POPUP;

@@ -164,6 +164,26 @@ internal static class Win32
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint dwAffinity);
 
+    // ---- DPI awareness ----
+
+    // The overlay refracts a WGC capture, which is always in PHYSICAL pixels. The window
+    // geometry (GetWindowRect, CreateWindowEx coords) must therefore also be in physical
+    // pixels, or the cropped backdrop region won't line up with what's behind the pill on a
+    // scaled display. Declaring Per-Monitor-V2 awareness makes all of this physical-pixel.
+    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 == (HANDLE)-4. Win10 1703+.
+    public static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (IntPtr)(-4);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+    // Primary-monitor size in physical pixels (Per-Monitor-V2 aware). SM_CXSCREEN/SM_CYSCREEN.
+    public const int SM_CXSCREEN = 0;
+    public const int SM_CYSCREEN = 1;
+
+    [DllImport("user32.dll")]
+    public static extern int GetSystemMetrics(int nIndex);
+
     // ---- Windows.Graphics.Capture / Direct3D interop free functions ----
 
     // Wraps a DXGI device as a WinRT IDirect3DDevice (IInspectable). Lives in d3d11.dll.
