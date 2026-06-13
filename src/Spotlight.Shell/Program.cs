@@ -11,8 +11,8 @@ internal static class Program
         try
         {
             using var host = new CompositorHost();
-            // ~560x56 rounded glass pill, auto-close after 4s.
-            host.Run(width: 560, height: 56, autoCloseMs: 4000);
+            // ~560x56 rounded glass pill, auto-close after 8s.
+            host.Run(width: 560, height: 56, autoCloseMs: 8000);
             Console.WriteLine("[Spike] Completed without fatal error.");
         }
         catch (Exception ex)

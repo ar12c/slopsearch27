@@ -162,3 +162,22 @@ internal interface ICompositorDesktopInterop
 
     void EnsureOnThread(int threadId);
 }
+
+/// <summary>
+/// COM interop for <c>ICompositorInterop</c> — bridges native DXGI/D3D resources into the
+/// system <c>Windows.UI.Composition.Compositor</c>. Used here to wrap a Direct2D-rendered
+/// composition swapchain as an <c>ICompositionSurface</c>.
+/// IID: 25297D5C-3AD4-4C9C-B5CF-E36A38512330.
+/// Vtable order must match the native interface exactly.
+/// </summary>
+[ComImport]
+[Guid("25297D5C-3AD4-4C9C-B5CF-E36A38512330")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface ICompositorInterop
+{
+    void CreateCompositionSurfaceForHandle(IntPtr swapChain, out IntPtr result);
+
+    void CreateCompositionSurfaceForSwapChain(IntPtr swapChain, out IntPtr result);
+
+    void CreateGraphicsDevice(IntPtr renderingDevice, out IntPtr result);
+}

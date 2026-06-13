@@ -5,6 +5,7 @@ using Windows.UI.Composition;
 using Windows.UI.Composition.Desktop;
 using WinRT;
 using Spotlight.Shell.Interop;
+using Spotlight.Shell.Render;
 
 namespace Spotlight.Shell.Composition;
 
@@ -23,6 +24,7 @@ internal sealed class CompositorHost : IDisposable
 
     private Compositor? _compositor;
     private DesktopWindowTarget? _target;
+    private GlassRenderer? _glassRenderer;
 
     public IntPtr Hwnd => _hwnd;
 
@@ -115,34 +117,22 @@ internal sealed class CompositorHost : IDisposable
         root.RelativeSizeAdjustment = Vector2.One;
         _target!.Root = root;
 
-        // The "glass" pill: rounded rect, semi-transparent dark fill.
+        // Render the glass pill with Direct2D and bridge its swapchain into Composition.
+        _glassRenderer = new GlassRenderer(width, height);
+        _glassRenderer.Initialize(_compositor);
+
+        var brush = _compositor.CreateSurfaceBrush(_glassRenderer.Surface);
+
         var glass = _compositor.CreateSpriteVisual();
         glass.Size = new Vector2(width, height);
-
-        // Semi-transparent dark brush (premultiplied alpha handled by Composition).
-        var brush = _compositor.CreateColorBrush(Color.FromArgb(180, 18, 18, 22));
         glass.Brush = brush;
 
-        // Round the corners via a clip with a rounded-rect geometry surrogate:
-        // RoundedRectangleClip is not on Windows.UI.Composition pre-Win11 in all SDKs,
-        // so we approximate using a rectangle clip; corner rounding for the real app
-        // will use a Win2D/D2D mask or CompositionRoundedRectangleGeometry where present.
-        try
-        {
-            var geo = _compositor.CreateRoundedRectangleGeometry();
-            geo.Size = new Vector2(width, height);
-            geo.CornerRadius = new Vector2(24, 24);
-            var clip = _compositor.CreateGeometricClip(geo);
-            glass.Clip = clip;
-            Log("Applied CompositionRoundedRectangleGeometry corner radius 24.");
-        }
-        catch (Exception ex)
-        {
-            Log($"Rounded-rect geometry clip unavailable ({ex.GetType().Name}: {ex.Message}); proceeding with square sprite.");
-        }
+        // Center the pill in the window.
+        glass.AnchorPoint = new Vector2(0.5f, 0.5f);
+        glass.RelativeOffsetAdjustment = new Vector3(0.5f, 0.5f, 0f);
 
         root.Children.InsertAtTop(glass);
-        Log("Visual tree built: rounded glass SpriteVisual attached to DesktopWindowTarget root.");
+        Log("Visual tree built: D2D glass-pill swapchain surface brush attached to DesktopWindowTarget root.");
     }
 
     private IntPtr WndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
@@ -178,6 +168,8 @@ internal sealed class CompositorHost : IDisposable
 
     public void Dispose()
     {
+        _glassRenderer?.Dispose();
+        _glassRenderer = null;
         if (_hwnd != IntPtr.Zero)
         {
             Win32.DestroyWindow(_hwnd);
