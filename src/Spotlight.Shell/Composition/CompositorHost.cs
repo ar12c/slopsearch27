@@ -17,6 +17,8 @@ namespace Spotlight.Shell.Composition;
 internal sealed class CompositorHost : IDisposable
 {
     private const string ClassName = "SpotlightSpikeWindow";
+    private const int TimerAutoClose = 1;
+    private const int TimerRender = 2;
 
     private Win32.WndProc? _wndProcDelegate; // keep alive against GC
     private IntPtr _hwnd;
@@ -39,10 +41,19 @@ internal sealed class CompositorHost : IDisposable
         CreateTarget();
         BuildVisualTree(width, height);
 
-        // Auto-close timer so the spike doesn't leave a window on screen.
-        Win32.SetTimer(_hwnd, (UIntPtr)1, (uint)autoCloseMs, IntPtr.Zero);
+        // Auto-close timer (id 1) so the spike doesn't leave a window on screen.
+        Win32.SetTimer(_hwnd, (UIntPtr)TimerAutoClose, (uint)autoCloseMs, IntPtr.Zero);
+        // Render timer (id 2) ~60fps drives the live refraction loop.
+        Win32.SetTimer(_hwnd, (UIntPtr)TimerRender, 16, IntPtr.Zero);
 
         Win32.ShowWindow(_hwnd, Win32.SW_SHOW);
+
+        // Make the overlay invisible to its own monitor capture (no feedback loop).
+        if (!Win32.SetWindowDisplayAffinity(_hwnd, Win32.WDA_EXCLUDEFROMCAPTURE))
+            Log($"SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed, GetLastError={Marshal.GetLastWin32Error()} (capture feedback possible).");
+        else
+            Log("WDA_EXCLUDEFROMCAPTURE set; overlay excluded from its own capture.");
+
         Log("Window shown. Pumping messages until auto-close...");
         PumpMessages();
     }
@@ -118,7 +129,7 @@ internal sealed class CompositorHost : IDisposable
         _target!.Root = root;
 
         // Render the glass pill with Direct2D and bridge its swapchain into Composition.
-        _glassRenderer = new GlassRenderer(width, height);
+        _glassRenderer = new GlassRenderer(width, height, _hwnd);
         _glassRenderer.Initialize(_compositor);
 
         var brush = _compositor.CreateSurfaceBrush(_glassRenderer.Surface);
@@ -140,7 +151,15 @@ internal sealed class CompositorHost : IDisposable
         switch (msg)
         {
             case Win32.WM_TIMER:
-                Win32.KillTimer(hWnd, (UIntPtr)1);
+                int timerId = (int)wParam;
+                if (timerId == TimerRender)
+                {
+                    _glassRenderer?.RenderFrame();
+                    return IntPtr.Zero;
+                }
+                // Auto-close (id 1): stop both timers and tear down.
+                Win32.KillTimer(hWnd, (UIntPtr)TimerRender);
+                Win32.KillTimer(hWnd, (UIntPtr)TimerAutoClose);
                 Log("Auto-close timer fired; posting WM_CLOSE.");
                 Win32.PostMessage(hWnd, Win32.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
                 return IntPtr.Zero;
