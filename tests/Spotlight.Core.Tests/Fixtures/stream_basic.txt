@@ -1,0 +1,8 @@
+data: {"choices":[{"delta":{"content":"The "}}]}
+data: {"choices":[{"delta":{"content":"capital "}}]}
+data: {"choices":[{"delta":{"content":"of "}}]}
+data: {"choices":[{"delta":{"content":"France "}}]}
+data: {"choices":[{"delta":{"content":"is "}}]}
+data: {"choices":[{"delta":{"content":"Paris."}}]}
+data: {"choices":[{"delta":{"annotations":[{"type":"url_citation","url_citation":{"title":"Paris","url":"https://example.com/paris","start_index":0,"end_index":5}},{"type":"url_citation","url_citation":{"title":"Paris Duplicate","url":"https://example.com/paris","start_index":10,"end_index":20}}]}}]}
+data: [DONE]

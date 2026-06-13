@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ResourceDictionary
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <!-- ============================================================== -->
+    <!-- Liquid glass palette (faithful to the design spec).            -->
+    <!-- Base near-black #0C0C0E, mid grey #46484C, white rim at low a. -->
+    <!-- ============================================================== -->
+    <Color x:Key="GlassBaseColor">#FF0C0C0E</Color>
+    <Color x:Key="GlassMidColor">#4D46484C</Color>      <!-- ~30% alpha -->
+    <Color x:Key="GlassRimColor">#26FFFFFF</Color>       <!-- ~15% white top rim -->
+    <Color x:Key="GlassRimStrongColor">#40FFFFFF</Color> <!-- ~25% white -->
+    <Color x:Key="PanelFillColor">#B3121214</Color>      <!-- translucent dark panel -->
+    <Color x:Key="ChipFillColor">#1FFFFFFF</Color>
+    <Color x:Key="ChipActiveFillColor">#3DFFFFFF</Color>
+
+    <!-- Search pill: vertical near-black -> translucent grey. -->
+    <LinearGradientBrush x:Key="SearchBarBrush" StartPoint="0.5,0" EndPoint="0.5,1">
+        <GradientStop Color="{StaticResource GlassBaseColor}" Offset="0.0" />
+        <GradientStop Color="#FF111114" Offset="0.55" />
+        <GradientStop Color="{StaticResource GlassMidColor}" Offset="1.0" />
+    </LinearGradientBrush>
+
+    <!-- Top-weighted white rim overlay (sits as a thin inner border). -->
+    <LinearGradientBrush x:Key="RimHighlightBrush" StartPoint="0.5,0" EndPoint="0.5,1">
+        <GradientStop Color="{StaticResource GlassRimStrongColor}" Offset="0.0" />
+        <GradientStop Color="#00FFFFFF" Offset="0.25" />
+        <GradientStop Color="#00FFFFFF" Offset="1.0" />
+    </LinearGradientBrush>
+
+    <!-- Results panel fill. -->
+    <SolidColorBrush x:Key="PanelBrush" Color="{StaticResource PanelFillColor}" />
+    <SolidColorBrush x:Key="ChipBrush" Color="{StaticResource ChipFillColor}" />
+    <SolidColorBrush x:Key="ChipActiveBrush" Color="{StaticResource ChipActiveFillColor}" />
+    <SolidColorBrush x:Key="GlassTextBrush" Color="#FFF2F2F4" />
+    <SolidColorBrush x:Key="GlassSubtleTextBrush" Color="#99FFFFFF" />
+    <SolidColorBrush x:Key="GlassHairlineBrush" Color="{StaticResource GlassRimColor}" />
+    <SolidColorBrush x:Key="AskAiAccentBrush" Color="#FF7AA2FF" />
+
+    <!-- Shared corner radii. -->
+    <x:Double x:Key="SearchBarRadius">33</x:Double>
+    <x:Double x:Key="PanelRadius">30</x:Double>
+    <CornerRadius x:Key="SearchBarCornerRadius">33</CornerRadius>
+    <CornerRadius x:Key="PanelCornerRadius">30</CornerRadius>
+    <CornerRadius x:Key="ChipCornerRadius">16</CornerRadius>
+    <CornerRadius x:Key="IconTileCornerRadius">10</CornerRadius>
+
+    <!-- Category chip style (pill border). -->
+    <Style x:Key="CategoryChipStyle" TargetType="Border">
+        <Setter Property="Background" Value="{StaticResource ChipBrush}" />
+        <Setter Property="CornerRadius" Value="{StaticResource ChipCornerRadius}" />
+        <Setter Property="Padding" Value="14,6" />
+        <Setter Property="Margin" Value="0,0,8,0" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="BorderBrush" Value="{StaticResource GlassHairlineBrush}" />
+    </Style>
+
+    <!-- Borderless search TextBox: transparent, white text, no chrome. -->
+    <Style x:Key="GlassSearchBoxStyle" TargetType="TextBox">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="Foreground" Value="{StaticResource GlassTextBrush}" />
+        <Setter Property="FontSize" Value="22" />
+        <Setter Property="FontWeight" Value="SemiLight" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+        <Setter Property="VerticalContentAlignment" Value="Center" />
+        <Setter Property="SelectionHighlightColor" Value="#557AA2FF" />
+        <!-- Make the default TextBox chrome transparent (keeps built-in
+             placeholder + caret behaviour intact rather than re-templating). -->
+        <Setter Property="Padding" Value="0" />
+    </Style>
+
+</ResourceDictionary>

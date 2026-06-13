@@ -1,0 +1,264 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="Spotlight.App.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:vm="using:Spotlight.App.ViewModels"
+    xmlns:conv="using:Spotlight.App.Converters"
+    xmlns:core="using:Spotlight.Core.Ai"
+    xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+    mc:Ignorable="d">
+
+    <!-- Root is transparent; the system Acrylic backdrop shows through. -->
+    <Grid x:Name="RootGrid"
+          Background="Transparent"
+          RequestedTheme="Dark"
+          Padding="16">
+
+        <!-- Vertical stack: search pill, chips, results panel. -->
+        <StackPanel x:Name="ContentRoot"
+                    VerticalAlignment="Top"
+                    Spacing="12">
+
+            <!-- ===================== SEARCH PILL ===================== -->
+            <Grid x:Name="SearchBarHost">
+                <!-- Drop shadow host (ThemeShadow needs a receiver; we keep a
+                     soft Composition shadow applied in code-behind on this Border). -->
+                <Border x:Name="SearchBar"
+                        Height="66"
+                        CornerRadius="{StaticResource SearchBarCornerRadius}"
+                        Background="{StaticResource SearchBarBrush}"
+                        BorderThickness="1"
+                        BorderBrush="{StaticResource GlassHairlineBrush}">
+                    <Grid Padding="22,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+
+                        <!-- Search glyph -->
+                        <FontIcon Grid.Column="0"
+                                  Glyph="&#xE721;"
+                                  FontSize="20"
+                                  Foreground="{StaticResource GlassSubtleTextBrush}"
+                                  Margin="0,0,14,0"
+                                  VerticalAlignment="Center" />
+
+                        <!-- Borderless query box -->
+                        <TextBox x:Name="QueryBox"
+                                 Grid.Column="1"
+                                 Style="{StaticResource GlassSearchBoxStyle}"
+                                 PlaceholderText="Search apps or ask AI..."
+                                 Text="{x:Bind ViewModel.QueryText, Mode=TwoWay}"
+                                 TextChanged="OnQueryTextChanged"
+                                 Background="Transparent">
+                            <TextBox.Resources>
+                                <!-- Flatten the per-state backplate so the pill shows through. -->
+                                <SolidColorBrush x:Key="TextControlBackground" Color="Transparent" />
+                                <SolidColorBrush x:Key="TextControlBackgroundPointerOver" Color="Transparent" />
+                                <SolidColorBrush x:Key="TextControlBackgroundFocused" Color="Transparent" />
+                                <SolidColorBrush x:Key="TextControlBorderBrush" Color="Transparent" />
+                                <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="Transparent" />
+                                <SolidColorBrush x:Key="TextControlBorderBrushFocused" Color="Transparent" />
+                            </TextBox.Resources>
+                        </TextBox>
+
+                        <!-- Hint -->
+                        <TextBlock Grid.Column="2"
+                                   Text="Ask AI &#x21E7;&#x23CE;"
+                                   FontSize="13"
+                                   Foreground="{StaticResource GlassSubtleTextBrush}"
+                                   VerticalAlignment="Center"
+                                   Margin="12,0,8,0" />
+
+                        <!-- Settings gear -->
+                        <Button Grid.Column="3"
+                                x:Name="SettingsButton"
+                                Click="OnSettingsClick"
+                                Background="Transparent"
+                                BorderThickness="0"
+                                Padding="6"
+                                VerticalAlignment="Center"
+                                ToolTipService.ToolTip="Settings">
+                            <FontIcon Glyph="&#xE713;"
+                                      FontSize="18"
+                                      Foreground="{StaticResource GlassSubtleTextBrush}" />
+                        </Button>
+                    </Grid>
+                </Border>
+
+                <!-- Inner top white rim highlight overlay. -->
+                <Border CornerRadius="{StaticResource SearchBarCornerRadius}"
+                        Background="{StaticResource RimHighlightBrush}"
+                        IsHitTestVisible="False"
+                        Opacity="0.9" />
+            </Grid>
+
+            <!-- ===================== CATEGORY CHIPS ===================== -->
+            <StackPanel Orientation="Horizontal" Margin="6,0,0,0">
+                <Border Style="{StaticResource CategoryChipStyle}" Background="{StaticResource ChipActiveBrush}">
+                    <TextBlock Text="Apps" FontSize="13" Foreground="{StaticResource GlassTextBrush}" />
+                </Border>
+                <Border Style="{StaticResource CategoryChipStyle}">
+                    <TextBlock Text="Web" FontSize="13" Foreground="{StaticResource GlassSubtleTextBrush}" />
+                </Border>
+                <Border Style="{StaticResource CategoryChipStyle}">
+                    <TextBlock Text="AI" FontSize="13" Foreground="{StaticResource GlassSubtleTextBrush}" />
+                </Border>
+            </StackPanel>
+
+            <!-- ===================== RESULTS PANEL ===================== -->
+            <Grid x:Name="ResultsHost">
+                <Border x:Name="ResultsPanel"
+                        CornerRadius="{StaticResource PanelCornerRadius}"
+                        Background="{StaticResource PanelBrush}"
+                        BorderThickness="1"
+                        BorderBrush="{StaticResource GlassHairlineBrush}"
+                        MinHeight="120"
+                        MaxHeight="420">
+                    <Grid>
+                        <!-- (a) APP RESULTS (visibility driven from code-behind
+                             via ViewModel.PropertyChanged, since these are
+                             mutually-exclusive states with cross-fade). -->
+                        <ListView x:Name="ResultsList"
+                                  ItemsSource="{x:Bind ViewModel.ResultRows}"
+                                  SelectedIndex="{x:Bind ViewModel.SelectedIndex, Mode=TwoWay}"
+                                  SelectionMode="Single"
+                                  Background="Transparent"
+                                  Padding="8"
+                                  IsItemClickEnabled="True"
+                                  ItemClick="OnResultItemClick">
+                            <ListView.ItemContainerStyle>
+                                <Style TargetType="ListViewItem">
+                                    <Setter Property="Padding" Value="10,8" />
+                                    <Setter Property="CornerRadius" Value="12" />
+                                    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                </Style>
+                            </ListView.ItemContainerStyle>
+                            <ListView.ItemTemplate>
+                                <DataTemplate x:DataType="vm:ResultRow">
+                                    <Grid ColumnSpacing="14" Height="44">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+
+                                        <!-- Rounded icon tile -->
+                                        <Border Grid.Column="0"
+                                                Width="40" Height="40"
+                                                CornerRadius="{StaticResource IconTileCornerRadius}"
+                                                Background="#22FFFFFF">
+                                            <Grid>
+                                                <!-- Fallback glyph (Ask AI sparkle vs app placeholder) -->
+                                                <FontIcon FontSize="20"
+                                                          Foreground="{StaticResource GlassSubtleTextBrush}"
+                                                          Glyph="&#xE71D;" />
+                                                <!-- Lazily-loaded extracted icon overlays the glyph. -->
+                                                <Image x:Name="RowIcon"
+                                                       Stretch="Uniform"
+                                                       Loaded="OnRowIconLoaded" />
+                                            </Grid>
+                                        </Border>
+
+                                        <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                            <TextBlock Text="{x:Bind DisplayText}"
+                                                       FontSize="15"
+                                                       Foreground="{StaticResource GlassTextBrush}"
+                                                       TextTrimming="CharacterEllipsis" />
+                                            <TextBlock Text="Ask AI with web search"
+                                                       FontSize="12"
+                                                       Foreground="{StaticResource AskAiAccentBrush}"
+                                                       Visibility="{x:Bind conv:VisibilityHelpers.FromBool(IsAskAi)}" />
+                                        </StackPanel>
+                                    </Grid>
+                                </DataTemplate>
+                            </ListView.ItemTemplate>
+                        </ListView>
+
+                        <!-- (b) AI ANSWER PANE -->
+                        <Grid x:Name="AnswerPane"
+                              Visibility="Collapsed"
+                              Padding="18">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="*" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+
+                            <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="{x:Bind ViewModel.AnswerText, Mode=OneWay}"
+                                               TextWrapping="Wrap"
+                                               FontSize="15"
+                                               LineHeight="22"
+                                               Foreground="{StaticResource GlassTextBrush}" />
+                                    <!-- Blinking caret while streaming -->
+                                    <Rectangle x:Name="Caret"
+                                               Width="2" Height="18"
+                                               Margin="2,2,0,0"
+                                               Fill="{StaticResource GlassTextBrush}"
+                                               VerticalAlignment="Top"
+                                               Visibility="{x:Bind conv:VisibilityHelpers.FromBool(ViewModel.IsStreaming), Mode=OneWay}" />
+                                </StackPanel>
+                            </ScrollViewer>
+
+                            <!-- Sources -->
+                            <StackPanel x:Name="SourcesPanel"
+                                        Grid.Row="1" Margin="0,12,0,0"
+                                        Visibility="Collapsed">
+                                <TextBlock Text="Sources"
+                                           FontSize="12"
+                                           FontWeight="SemiBold"
+                                           Foreground="{StaticResource GlassSubtleTextBrush}"
+                                           Margin="0,0,0,4" />
+                                <ItemsControl ItemsSource="{x:Bind ViewModel.Citations, Mode=OneWay}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate x:DataType="core:Citation">
+                                            <HyperlinkButton Content="{x:Bind Title}"
+                                                             Tag="{x:Bind Url}"
+                                                             Click="OnCitationClick"
+                                                             FontSize="13"
+                                                             Padding="0,2" />
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </StackPanel>
+                        </Grid>
+
+                        <!-- (c) ERROR STATE -->
+                        <StackPanel x:Name="ErrorPane"
+                                    Visibility="Collapsed"
+                                    Padding="22"
+                                    Spacing="12"
+                                    VerticalAlignment="Center">
+                            <TextBlock Text="{x:Bind ViewModel.ErrorText, Mode=OneWay}"
+                                       TextWrapping="Wrap"
+                                       FontSize="14"
+                                       Foreground="#FFFFB3B3" />
+                            <Button Content="Retry"
+                                    Click="OnRetryClick"
+                                    HorizontalAlignment="Left" />
+                        </StackPanel>
+
+                        <!-- (d) EMPTY STATE hint -->
+                        <TextBlock x:Name="EmptyHint"
+                                   Visibility="Visible"
+                                   Text="Start typing to search apps or ask AI."
+                                   FontSize="14"
+                                   Foreground="{StaticResource GlassSubtleTextBrush}"
+                                   HorizontalAlignment="Center"
+                                   VerticalAlignment="Center" />
+                    </Grid>
+                </Border>
+
+                <!-- Inner rim highlight overlay for the panel. -->
+                <Border CornerRadius="{StaticResource PanelCornerRadius}"
+                        Background="{StaticResource RimHighlightBrush}"
+                        IsHitTestVisible="False"
+                        Opacity="0.6" />
+            </Grid>
+        </StackPanel>
+    </Grid>
+</Window>

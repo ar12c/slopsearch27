@@ -1,0 +1,3 @@
+data: {"choices":[{"delta":{"content":"Streaming "}}]}
+data: {"choices":[{"delta":{"content":"without done"}}]}
+data: {"choices":[{"delta":{"annotations":[{"type":"url_citation","url_citation":{"title":"No Done Source","url":"https://example.com/nodone","start_index":0,"end_index":9}}]}}]}

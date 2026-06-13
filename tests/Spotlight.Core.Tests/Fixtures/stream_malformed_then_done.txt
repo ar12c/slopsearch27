@@ -1,0 +1,4 @@
+data: {"choices":[{"delta":{"content":"Hello "}}]}
+data: {not json
+data: {"choices":[{"delta":{"content":"world"}}]}
+data: [DONE]

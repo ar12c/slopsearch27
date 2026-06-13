@@ -1,0 +1,3 @@
+data: {"choices":[{"delta":{"content":"Inlined annotation form."}}]}
+data: {"choices":[{"delta":{"annotations":[{"type":"url_citation","title":"Inlined Source","url":"https://example.com/inline","start_index":0,"end_index":4}]}}]}
+data: [DONE]
