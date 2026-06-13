@@ -37,9 +37,6 @@ internal sealed class CompositorHost : IDisposable
         CreateTarget();
         BuildVisualTree(width, height);
 
-        // ---- Win2D interop probe (Question 2) ----
-        Win2DProbe.Run(_compositor);
-
         // Auto-close timer so the spike doesn't leave a window on screen.
         Win32.SetTimer(_hwnd, (UIntPtr)1, (uint)autoCloseMs, IntPtr.Zero);
 
