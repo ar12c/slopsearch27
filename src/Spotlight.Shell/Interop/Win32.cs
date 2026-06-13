@@ -116,6 +116,60 @@ internal static class Win32
     [DllImport("kernel32.dll")]
     public static extern IntPtr GetModuleHandle(string? lpModuleName);
 
+    // ---- Monitor / window geometry (for cropping the captured desktop) ----
+
+    public const uint MONITOR_DEFAULTTONEAREST = 0x00000002;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+
+        public int Width => Right - Left;
+        public int Height => Bottom - Top;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MONITORINFO
+    {
+        public uint cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+    }
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+    // ---- Display affinity (exclude the overlay from its own capture) ----
+
+    // WDA_EXCLUDEFROMCAPTURE renders the window normally to the user but makes it
+    // invisible to screen-capture APIs (incl. our own WGC monitor capture), which
+    // is essential to avoid an infinite refraction feedback loop.
+    public const uint WDA_NONE = 0x00000000;
+    public const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint dwAffinity);
+
+    // ---- Windows.Graphics.Capture / Direct3D interop free functions ----
+
+    // Wraps a DXGI device as a WinRT IDirect3DDevice (IInspectable). Lives in d3d11.dll.
+    [DllImport("d3d11.dll", EntryPoint = "CreateDirect3D11DeviceFromDXGIDevice", SetLastError = true)]
+    public static extern int CreateDirect3D11DeviceFromDXGIDevice(IntPtr dxgiDevice, out IntPtr graphicsDevice);
+
     // ---- Dispatcher queue (required before creating a Compositor on a thread) ----
 
     public enum DISPATCHERQUEUE_THREAD_APARTMENTTYPE
@@ -180,4 +234,32 @@ internal interface ICompositorInterop
     void CreateCompositionSurfaceForSwapChain(IntPtr swapChain, out IntPtr result);
 
     void CreateGraphicsDevice(IntPtr renderingDevice, out IntPtr result);
+}
+
+/// <summary>
+/// Activation-factory interop for <c>Windows.Graphics.Capture.GraphicsCaptureItem</c>.
+/// Lets us create a capture item for a raw HMONITOR / HWND without a UI picker.
+/// IID: 3628E81B-3CAC-4C60-B7F4-23CE0E0C3356.
+/// </summary>
+[ComImport]
+[Guid("3628E81B-3CAC-4C60-B7F4-23CE0E0C3356")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IGraphicsCaptureItemInterop
+{
+    void CreateForWindow(IntPtr window, in Guid riid, out IntPtr result);
+
+    void CreateForMonitor(IntPtr monitor, in Guid riid, out IntPtr result);
+}
+
+/// <summary>
+/// Interop that unwraps a WinRT <c>IDirect3DSurface</c> back to a native DXGI/D3D11
+/// interface (here: <c>ID3D11Texture2D</c>).
+/// IID: A9B3D012-3DF2-4EE3-B8D1-8695F457D3C1.
+/// </summary>
+[ComImport]
+[Guid("A9B3D012-3DF2-4EE3-B8D1-8695F457D3C1")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IDirect3DDxgiInterfaceAccess
+{
+    void GetInterface(in Guid iid, out IntPtr ptr);
 }
