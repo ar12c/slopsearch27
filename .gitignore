@@ -1,0 +1,10 @@
+# Build output
+bin/
+obj/
+*.user
+
+# Brainstorm companion (local only)
+.superpowers/
+
+# Local settings / secrets
+**/settings.json
