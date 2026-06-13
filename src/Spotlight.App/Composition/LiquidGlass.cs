@@ -8,7 +8,7 @@
 //   Microsoft.Graphics.Win2D 1.4.0  → Microsoft.Graphics.Canvas.Effects
 
 using System.Numerics;
-using Microsoft.Graphics.Canvas;
+using Microsoft.Graphics.Canvas;         // CanvasComposite enum — used by CompositeEffect.Mode
 using Microsoft.Graphics.Canvas.Effects;
 using Microsoft.UI.Composition;
 using Windows.UI;
@@ -21,15 +21,17 @@ namespace Spotlight.App.Composition;
 /// </summary>
 /// <remarks>
 /// <para>
-/// All methods are stateless and side-effect-free on the compositor itself —
-/// callers own every object returned and are responsible for disposal.
+/// Most methods are stateless on the compositor — callers own every object
+/// returned and are responsible for disposal.  The exception is
+/// <see cref="GetOrBuildGlassFactory"/>, which mutates the static
+/// <c>_glassFactory</c> / <c>_cachedCompositor</c> cache fields.
 /// </para>
 /// <para>
 /// The effect-factory cache (<see cref="_glassFactory"/>) is keyed on the
-/// (blurRadius, saturation, tintAlpha) triple; a new factory is built only when
-/// those parameters differ from the last call.  In the common single-surface
-/// case the factory is created once and reused for every <c>CreateGlassBrush</c>
-/// call.
+/// (compositor, blurRadius, saturation, tintAlpha) 4-tuple; a new factory is
+/// built only when those parameters differ from the last call.  In the common
+/// single-surface case the factory is created once and reused for every
+/// <c>CreateGlassBrush</c> call.
 /// </para>
 /// </remarks>
 public static class LiquidGlass
@@ -71,6 +73,7 @@ public static class LiquidGlass
     // ------------------------------------------------------------------
 
     private static CompositionEffectFactory? _glassFactory;
+    private static Compositor?               _cachedCompositor;
     private static float _cachedBlur;
     private static float _cachedSaturation;
     private static float _cachedTintAlpha;
@@ -116,6 +119,8 @@ public static class LiquidGlass
     /// A <see cref="CompositionEffectBrush"/> whose <c>Backdrop</c> source is
     /// wired to the real compositor backdrop brush.  Assign this as a visual's
     /// <c>Brush</c> to paint live blurred desktop content beneath it.
+    /// The returned brush internally holds a compositor backdrop brush; both are
+    /// released when the caller disposes the returned effect brush.
     /// </returns>
     public static CompositionEffectBrush CreateGlassBrush(
         Compositor compositor,
@@ -198,12 +203,16 @@ public static class LiquidGlass
     }
 
     /// <summary>
-    /// Animates a glass drawer surface from its collapsed 18 px seed-circle state
+    /// Animates a glass drawer surface from the collapsed 18 px seed-circle state
     /// to the specified expanded dimensions, using the Apple ease-out curve at
     /// ~360 ms (Tier 1 bloom — no metaball bridge).
     /// </summary>
     /// <remarks>
-    /// The animation simultaneously drives:
+    /// The method explicitly seeds the collapsed state at entry
+    /// (<c>geometry.Size</c>, <c>geometry.CornerRadius</c>, and <c>surface.Offset</c>
+    /// are all set to the 18 px circle values before the animations start), so
+    /// callers do not need to pre-position the surface.  The animation then
+    /// simultaneously drives:
     /// <list type="bullet">
     ///   <item><see cref="CompositionRoundedRectangleGeometry.Size"/> (Vector2 key-frame)</item>
     ///   <item><see cref="CompositionRoundedRectangleGeometry.CornerRadius"/> (Vector2 key-frame)</item>
@@ -239,6 +248,12 @@ public static class LiquidGlass
         var collapsedRadius = new Vector2(CollapsedCircleDiameter / 2f, CollapsedCircleDiameter / 2f);
         var expandedRadius  = new Vector2(expandedCornerRadius, expandedCornerRadius);
 
+        // Deterministically seed the collapsed state so the bloom always starts
+        // from the 18 px circle regardless of whatever state the surface was in.
+        geometry.Size         = collapsedSize;
+        geometry.CornerRadius = collapsedRadius;
+        surface.Offset        = collapsedOffset;
+
         // -- Size --
         var sizeAnim = compositor.CreateVector2KeyFrameAnimation();
         sizeAnim.Duration = dur;
@@ -263,10 +278,15 @@ public static class LiquidGlass
     }
 
     /// <summary>
-    /// Animates a glass drawer surface from its current expanded state back to
-    /// the collapsed 18 px seed-circle, using the Apple ease-out curve at
-    /// ~220 ms (slightly faster than open, per spec).
+    /// Animates a glass drawer surface from its current state (wherever it is,
+    /// including mid-open) back to the collapsed 18 px seed-circle, using the
+    /// Apple ease-out curve at ~220 ms (slightly faster than open, per spec).
     /// </summary>
+    /// <remarks>
+    /// Keyframe 0 uses an expression keyframe (<c>"this.StartingValue"</c>) so
+    /// the collapse always starts smoothly from the surface's current animated
+    /// position — preventing a pop if triggered during an in-progress open.
+    /// </remarks>
     /// <param name="surface">The <see cref="ShapeVisual"/> whose <c>Offset</c> is animated.</param>
     /// <param name="geometry">The <see cref="CompositionRoundedRectangleGeometry"/> whose <c>Size</c> and <c>CornerRadius</c> are animated.</param>
     /// <param name="collapsedOffset">Target <c>Offset</c> — where the seed circle should land.</param>
@@ -290,16 +310,19 @@ public static class LiquidGlass
         // -- Size --
         var sizeAnim = compositor.CreateVector2KeyFrameAnimation();
         sizeAnim.Duration = dur;
+        sizeAnim.InsertExpressionKeyFrame(0f, "this.StartingValue", ease);
         sizeAnim.InsertKeyFrame(1f, collapsedSize, ease);
 
         // -- Corner radius --
         var radiusAnim = compositor.CreateVector2KeyFrameAnimation();
         radiusAnim.Duration = dur;
+        radiusAnim.InsertExpressionKeyFrame(0f, "this.StartingValue", ease);
         radiusAnim.InsertKeyFrame(1f, collapsedRadius, ease);
 
         // -- Offset --
         var offsetAnim = compositor.CreateVector3KeyFrameAnimation();
         offsetAnim.Duration = dur;
+        offsetAnim.InsertExpressionKeyFrame(0f, "this.StartingValue", ease);
         offsetAnim.InsertKeyFrame(1f, collapsedOffset, ease);
 
         geometry.StartAnimation(nameof(CompositionRoundedRectangleGeometry.Size),         sizeAnim);
@@ -367,8 +390,9 @@ public static class LiquidGlass
         float saturation,
         float tintAlpha)
     {
-        // Fast path: same parameters as last time → reuse.
+        // Fast path: same compositor and same parameters as last time → reuse.
         if (_glassFactory is not null
+            && ReferenceEquals(_cachedCompositor, compositor)
             && _cachedBlur       == blurRadius
             && _cachedSaturation == saturation
             && _cachedTintAlpha  == tintAlpha)
@@ -405,7 +429,7 @@ public static class LiquidGlass
 
         // Near-black tint colour baked from the palette constant at the requested alpha.
         var tintColor = Color.FromArgb(
-            (byte)(tintAlpha * 255f),
+            (byte)Math.Clamp(tintAlpha * 255f, 0f, 255f),
             GlassBaseColor.R,
             GlassBaseColor.G,
             GlassBaseColor.B);
@@ -426,7 +450,8 @@ public static class LiquidGlass
         composite.Sources.Add(sat);  // destination (bottom layer — blurred desktop)
         composite.Sources.Add(tint); // source      (top layer  — semi-opaque tint)
 
-        _glassFactory    = compositor.CreateEffectFactory(composite);
+        _glassFactory     = compositor.CreateEffectFactory(composite);
+        _cachedCompositor = compositor;
         _cachedBlur       = blurRadius;
         _cachedSaturation = saturation;
         _cachedTintAlpha  = tintAlpha;
