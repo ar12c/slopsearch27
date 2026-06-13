@@ -78,7 +78,7 @@ Re-summon resets to the pill; the pill itself gets a subtle scale 0.96→1 sprin
 - **`AiAnswer`** → streaming answer text + blinking caret + sources (reuse existing markup, restyled into the drawer).
 - **`Error`** → message + Retry, inside the drawer.
 
-**Category tabs (option A):** a tab row at the top of the **Apps** drawer (`All` + categories). Categorization is **best-effort** from a small built-in keyword→category map (e.g. Photoshop/Illustrator→Creativity, VS/terminal→Developer); unclassified apps appear under `All` only. Tabs filter the visible grid; `All` is default and selected on each summon. *This is the one area I'm flagging for your review (§9)* — it's cosmetic chrome and can be dropped to "All only" if you'd rather not have heuristic buckets.
+**Category tabs (option A):** a tab row at the top of the **Apps** drawer (`All` + categories). Categorization is **best-effort** from a small built-in keyword→category map (e.g. Photoshop/Illustrator→Creativity, VS/terminal→Developer); unclassified apps appear under `All` only. Tabs filter the visible grid; `All` is default and selected on each summon. *(Confirmed: keep — see §9.)*
 
 ## 7. Overlay window (transparency)
 
@@ -103,9 +103,9 @@ The window must be a true transparent overlay so only the glass surfaces are vis
 
 `Spotlight.Core` (indexing, routing, AI, settings) is otherwise untouched; its tests keep passing.
 
-## 9. Open item for your review
+## 9. Resolved decisions
 
-**Category tabs** (§6): keep the best-effort heuristic category buckets, or simplify the Apps drawer to a single grid with no tabs ("All" only)? Default in this spec is to keep them as cosmetic chrome with a heuristic map. Tell me if you'd prefer to drop them.
+**Category tabs** (§6): **Keep** the best-effort heuristic category buckets (user-confirmed). The Apps drawer shows `All` + heuristic categories, with everything always reachable under `All`.
 
 ## 10. Risks & mitigations
 

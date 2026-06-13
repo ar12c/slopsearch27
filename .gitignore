@@ -2,6 +2,15 @@
 bin/
 obj/
 *.user
+.vs/
+*.suo
+[Aa][Rr][Mm]/
+[Aa][Rr][Mm]64/
+x64/
+x86/
+AppPackages/
+*.appx
+*.msix
 
 # Brainstorm companion (local only)
 .superpowers/
