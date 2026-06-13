@@ -6,69 +6,95 @@
     <!-- ============================================================== -->
     <!-- Liquid glass palette (faithful to the design spec).            -->
     <!-- Base near-black #0C0C0E, mid grey #46484C, white rim at low a. -->
+    <!-- These mirror the constants in Composition/LiquidGlass.cs; keep -->
+    <!-- both in sync if the design changes.                            -->
     <!-- ============================================================== -->
     <Color x:Key="GlassBaseColor">#FF0C0C0E</Color>
     <Color x:Key="GlassMidColor">#4D46484C</Color>      <!-- ~30% alpha -->
     <Color x:Key="GlassRimColor">#26FFFFFF</Color>       <!-- ~15% white top rim -->
     <Color x:Key="GlassRimStrongColor">#40FFFFFF</Color> <!-- ~25% white -->
     <Color x:Key="PanelFillColor">#B3121214</Color>      <!-- translucent dark panel -->
-    <Color x:Key="ChipFillColor">#1FFFFFFF</Color>
-    <Color x:Key="ChipActiveFillColor">#3DFFFFFF</Color>
 
-    <!-- Search pill: vertical near-black -> translucent grey. -->
-    <LinearGradientBrush x:Key="SearchBarBrush" StartPoint="0.5,0" EndPoint="0.5,1">
-        <GradientStop Color="{StaticResource GlassBaseColor}" Offset="0.0" />
-        <GradientStop Color="#FF111114" Offset="0.55" />
-        <GradientStop Color="{StaticResource GlassMidColor}" Offset="1.0" />
-    </LinearGradientBrush>
-
-    <!-- Top-weighted white rim overlay (sits as a thin inner border). -->
+    <!-- Top-weighted white rim overlay (sits as a thin inner border on the
+         pill and drawer; pairs with the composition rim brush at runtime). -->
     <LinearGradientBrush x:Key="RimHighlightBrush" StartPoint="0.5,0" EndPoint="0.5,1">
         <GradientStop Color="{StaticResource GlassRimStrongColor}" Offset="0.0" />
         <GradientStop Color="#00FFFFFF" Offset="0.25" />
         <GradientStop Color="#00FFFFFF" Offset="1.0" />
     </LinearGradientBrush>
 
-    <!-- Results panel fill. -->
-    <SolidColorBrush x:Key="PanelBrush" Color="{StaticResource PanelFillColor}" />
-    <SolidColorBrush x:Key="ChipBrush" Color="{StaticResource ChipFillColor}" />
-    <SolidColorBrush x:Key="ChipActiveBrush" Color="{StaticResource ChipActiveFillColor}" />
+    <!-- Text + hairline brushes. -->
     <SolidColorBrush x:Key="GlassTextBrush" Color="#FFF2F2F4" />
     <SolidColorBrush x:Key="GlassSubtleTextBrush" Color="#99FFFFFF" />
     <SolidColorBrush x:Key="GlassHairlineBrush" Color="{StaticResource GlassRimColor}" />
     <SolidColorBrush x:Key="AskAiAccentBrush" Color="#FF7AA2FF" />
 
-    <!-- Shared corner radii. -->
-    <x:Double x:Key="SearchBarRadius">33</x:Double>
-    <x:Double x:Key="PanelRadius">30</x:Double>
-    <CornerRadius x:Key="SearchBarCornerRadius">33</CornerRadius>
-    <CornerRadius x:Key="PanelCornerRadius">30</CornerRadius>
-    <CornerRadius x:Key="ChipCornerRadius">16</CornerRadius>
-    <CornerRadius x:Key="IconTileCornerRadius">10</CornerRadius>
+    <!-- Cell / tile / tab fills (the glass surfaces themselves come from the
+         composition layer; these tint the XAML content layered above). -->
+    <SolidColorBrush x:Key="IconTileBrush" Color="#1FFFFFFF" />
+    <SolidColorBrush x:Key="TabActiveBrush" Color="#33FFFFFF" />
+    <SolidColorBrush x:Key="CellSelectedBrush" Color="#2EFFFFFF" />
 
-    <!-- Category chip style (pill border). -->
-    <Style x:Key="CategoryChipStyle" TargetType="Border">
-        <Setter Property="Background" Value="{StaticResource ChipBrush}" />
-        <Setter Property="CornerRadius" Value="{StaticResource ChipCornerRadius}" />
-        <Setter Property="Padding" Value="14,6" />
-        <Setter Property="Margin" Value="0,0,8,0" />
-        <Setter Property="BorderThickness" Value="1" />
-        <Setter Property="BorderBrush" Value="{StaticResource GlassHairlineBrush}" />
-    </Style>
+    <!-- ============================================================== -->
+    <!-- Corner radii (overlay redesign geometry).                      -->
+    <!-- ============================================================== -->
+    <x:Double x:Key="PillRadius">28</x:Double>
+    <x:Double x:Key="DrawerRadius">24</x:Double>
+    <CornerRadius x:Key="PillCornerRadius">28</CornerRadius>
+    <CornerRadius x:Key="DrawerCornerRadius">24</CornerRadius>
+    <CornerRadius x:Key="TabCornerRadius">14</CornerRadius>
+    <CornerRadius x:Key="GridCellCornerRadius">14</CornerRadius>
+    <CornerRadius x:Key="IconTileCornerRadius">12</CornerRadius>
 
-    <!-- Borderless search TextBox: transparent, white text, no chrome. -->
+    <!-- ============================================================== -->
+    <!-- Styles                                                          -->
+    <!-- ============================================================== -->
+
+    <!-- Borderless search TextBox in the pill: transparent, white text, no
+         chrome.  Keeps built-in placeholder + caret behaviour intact. -->
     <Style x:Key="GlassSearchBoxStyle" TargetType="TextBox">
         <Setter Property="Background" Value="Transparent" />
         <Setter Property="BorderThickness" Value="0" />
         <Setter Property="Foreground" Value="{StaticResource GlassTextBrush}" />
-        <Setter Property="FontSize" Value="22" />
+        <Setter Property="FontSize" Value="20" />
         <Setter Property="FontWeight" Value="SemiLight" />
         <Setter Property="VerticalAlignment" Value="Center" />
         <Setter Property="VerticalContentAlignment" Value="Center" />
         <Setter Property="SelectionHighlightColor" Value="#557AA2FF" />
-        <!-- Make the default TextBox chrome transparent (keeps built-in
-             placeholder + caret behaviour intact rather than re-templating). -->
         <Setter Property="Padding" Value="0" />
+    </Style>
+
+    <!-- Category tab (Apps drawer): compact pill toggle. Active state is set
+         in code-behind by swapping Background to TabActiveBrush. -->
+    <Style x:Key="CategoryTabStyle" TargetType="Button">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="Foreground" Value="{StaticResource GlassSubtleTextBrush}" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="CornerRadius" Value="{StaticResource TabCornerRadius}" />
+        <Setter Property="Padding" Value="14,6" />
+        <Setter Property="Margin" Value="0,0,6,0" />
+        <Setter Property="FontSize" Value="13" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+
+    <!-- App icon-grid cell: rounded tile + name label. Selection highlight is
+         applied via the GridView ItemContainerStyle below. -->
+    <Style x:Key="GridCellTileStyle" TargetType="Border">
+        <Setter Property="Width" Value="56" />
+        <Setter Property="Height" Value="56" />
+        <Setter Property="CornerRadius" Value="{StaticResource IconTileCornerRadius}" />
+        <Setter Property="Background" Value="{StaticResource IconTileBrush}" />
+        <Setter Property="HorizontalAlignment" Value="Center" />
+    </Style>
+
+    <!-- Selection container for the icon grid (highlights the focused cell). -->
+    <Style x:Key="GridCellContainerStyle" TargetType="GridViewItem">
+        <Setter Property="Margin" Value="4" />
+        <Setter Property="Padding" Value="6" />
+        <Setter Property="CornerRadius" Value="{StaticResource GridCellCornerRadius}" />
+        <Setter Property="HorizontalContentAlignment" Value="Center" />
+        <Setter Property="VerticalContentAlignment" Value="Top" />
+        <Setter Property="Background" Value="Transparent" />
     </Style>
 
 </ResourceDictionary>

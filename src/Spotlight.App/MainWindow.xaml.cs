@@ -8,9 +8,12 @@ using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Spotlight.App.Abstractions;
+using Spotlight.App.Composition;
 using Spotlight.App.Converters;
 using Spotlight.App.ViewModels;
 using Spotlight.App.Views;
+using Spotlight.Core.Indexing;
+using Spotlight.Core.Models;
 using Spotlight.Core.Settings;
 using Windows.Graphics;
 using Windows.System;
@@ -27,14 +30,28 @@ using WindowActivatedEventArgs = Microsoft.UI.Xaml.WindowActivatedEventArgs;
 namespace Spotlight.App;
 
 /// <summary>
-/// The single frameless, transparent, always-on-top launcher window. Hidden at
-/// rest; summoned by the global hotkey. Owns the summon/dismiss Composition
-/// animations, the ~120ms query debounce, keyboard routing, and the Acrylic
-/// system backdrop.
+/// The single frameless, transparent, always-on-top overlay launcher window
+/// (macOS-Spotlight style). Hidden at rest; summoned by the global hotkey.
+/// At rest it shows a narrow floating glass <b>pill</b>; on typing a separate
+/// glass <b>drawer</b> blooms out below it (app icon grid or streaming AI
+/// answer). Owns the per-surface liquid-glass material, the bloom open/collapse
+/// animations, the ~120ms query debounce, keyboard routing, and the
+/// summon/dismiss lifecycle.
 /// </summary>
 public sealed partial class MainWindow : Window
 {
-    private const int WindowWidthDip = 720;
+    // -- Overlay geometry (DIPs; scaled by the monitor rasterization factor). --
+    private const float PillWidth = 440f;
+    private const float PillHeight = 56f;
+    private const float PillCornerRadius = 28f;
+    private const float PillDrawerGap = 6f;
+    private const float DrawerWidth = 520f;
+    private const float DrawerMaxHeight = 460f;
+    private const float DrawerCornerRadius = 24f;
+
+    // Margin reserved around the surfaces for the soft drop shadows so they are
+    // not clipped by the (transparent) window bounds.
+    private const float ShadowMargin = 40f;
 
     public MainViewModel ViewModel { get; }
 
@@ -45,10 +62,23 @@ public sealed partial class MainWindow : Window
 
     private readonly DispatcherQueue _dispatcher;
     private readonly DispatcherQueueTimer _debounceTimer;
+    private readonly AppCategoryClassifier _classifier = new();
 
     private AppWindow _appWindow = null!;
     private OverlappedPresenter? _presenter;
     private bool _settingsDialogOpen;
+
+    // -- Composition glass surfaces (built once on first load). --
+    private Compositor? _compositor;
+    private ShapeVisual? _pillVisual;
+    private ShapeVisual? _drawerVisual;
+    private CompositionRoundedRectangleGeometry? _drawerGeometry;
+    private bool _glassBuilt;
+    private bool _drawerOpen;
+
+    // Currently selected category tab ("All" means no filter). Reset each summon.
+    private string _selectedCategory = AllCategory;
+    private const string AllCategory = "All";
 
     public MainWindow(
         MainViewModel viewModel,
@@ -74,10 +104,14 @@ public sealed partial class MainWindow : Window
         _debounceTimer.Tick += (_, _) => ViewModel.OnQueryChanged(QueryBox.Text);
 
         ConfigureWindowChrome();
-        ApplyBackdrop();
         WireKeyboard();
+        BuildCategoryTabs();
+
+        // Build the glass surfaces once the visual tree (and its Compositor) is ready.
+        RootGrid.Loaded += OnRootLoaded;
 
         ViewModel.PropertyChanged += OnViewModelPropertyChanged;
+        ViewModel.ResultRows.CollectionChanged += OnResultRowsChanged;
         ViewModel.Citations.CollectionChanged += OnCitationsChanged;
 
         Activated += OnActivated;
@@ -89,8 +123,9 @@ public sealed partial class MainWindow : Window
     // ---------------------------------------------------------------------
 
     /// <summary>
-    /// Frameless, borderless, always-on-top, non-resizable. Extends content into
-    /// the (hidden) title bar so the whole surface is ours.
+    /// Frameless, borderless, always-on-top, non-resizable, and absent from the
+    /// taskbar / Alt-Tab switchers. Extends content into the (hidden) title bar
+    /// so the whole surface is ours.
     /// </summary>
     private void ConfigureWindowChrome()
     {
@@ -107,29 +142,47 @@ public sealed partial class MainWindow : Window
             p.SetBorderAndTitleBar(false, false);
         }
 
-        // Transparent so the Acrylic backdrop is the only visible material.
         if (_appWindow.TitleBar is not null)
         {
             _appWindow.TitleBar.ExtendsContentIntoTitleBar = true;
         }
+
+        // §7 fallback + "not in switchers": enable per-pixel layered alpha and
+        // the tool-window extended style on the HWND. The layered style lets the
+        // empty window area render transparent on runtimes where the composition
+        // root would otherwise paint opaque; the tool-window style keeps the
+        // overlay out of the taskbar and Alt-Tab switcher (this SDK's
+        // OverlappedPresenter has no IsShownInSwitchers). Non-fatal if it fails.
+        EnableTransparentSurface();
     }
 
     /// <summary>
-    /// Apply the SDK 1.6 <see cref="DesktopAcrylicBackdrop"/> by assigning
-    /// <see cref="Window.SystemBackdrop"/> (the supported high-level path — the
-    /// framework owns the <c>DesktopAcrylicController</c> wiring internally).
-    /// Wrapped in try/catch so the window still functions if Acrylic is
-    /// unavailable; the translucent XAML brushes provide a usable fallback look.
+    /// §7 transparency fallback. The primary approach is a transparent
+    /// composition root (no <see cref="Window.SystemBackdrop"/>) with the
+    /// pill/drawer painted as composition glass visuals. On runtimes where the
+    /// empty window area still renders opaque, the layered-window extended style
+    /// lets per-pixel alpha through.
     /// </summary>
-    private void ApplyBackdrop()
+    /// <remarks>
+    /// Wrapped so any interop failure is non-fatal — the overlay still functions
+    /// without it. TRUE transparency must be verified visually at runtime; the
+    /// worst-case documented fallback is a single near-invisible full-window
+    /// acrylic (not enabled here to keep the surfaces as the only material).
+    /// </remarks>
+    private void EnableTransparentSurface()
     {
         try
         {
-            SystemBackdrop = new DesktopAcrylicBackdrop();
+            IntPtr hwnd = WindowNative.GetWindowHandle(this);
+            IntPtr exStyle = NativeMethods.GetWindowLongPtr(hwnd, NativeMethods.GWL_EXSTYLE);
+            long updatedBits = exStyle.ToInt64()
+                | NativeMethods.WS_EX_LAYERED      // per-pixel alpha (transparency)
+                | NativeMethods.WS_EX_TOOLWINDOW;  // hide from taskbar + Alt-Tab
+            NativeMethods.SetWindowLongPtr(hwnd, NativeMethods.GWL_EXSTYLE, (IntPtr)updatedBits);
         }
         catch
         {
-            // No system backdrop: translucent brushes still render a usable surface.
+            // Non-fatal: composition-root transparency is the primary path.
         }
     }
 
@@ -164,10 +217,74 @@ public sealed partial class MainWindow : Window
     }
 
     // ---------------------------------------------------------------------
+    // Composition glass surfaces
+    // ---------------------------------------------------------------------
+
+    /// <summary>
+    /// Build the pill and drawer liquid-glass surfaces once the XAML tree (and
+    /// its Compositor) is available. The pill surface is static; the drawer
+    /// surface is seeded collapsed and morphed by the bloom animations.
+    /// </summary>
+    private void OnRootLoaded(object sender, RoutedEventArgs e)
+    {
+        BuildGlassSurfaces();
+        // Reflect the current VM state now that the surfaces exist.
+        ApplyState(ViewModel.State);
+    }
+
+    private void BuildGlassSurfaces()
+    {
+        if (_glassBuilt)
+        {
+            return;
+        }
+
+        try
+        {
+            _compositor = ElementCompositionPreview.GetElementVisual(RootGrid).Compositor;
+
+            // NOTE: LiquidGlass.CreateGlassShadow returns a DropShadow, but a
+            // DropShadow can only be hosted by a SpriteVisual/ContainerVisual —
+            // not the ShapeVisual the glass helper returns (this SDK doesn't
+            // expose Shadow on ShapeVisual). We therefore rely on the XAML rim
+            // borders for edge definition. A soft drop shadow would require
+            // wrapping each surface in a SpriteVisual, which conflicts with the
+            // helper animating the ShapeVisual geometry directly — out of scope
+            // for Tier 1. (Runtime: surfaces will have crisp edges, no soft cast.)
+
+            // -- Pill: static rounded glass surface mounted behind PillGlassHost. --
+            var (pillVisual, _) = LiquidGlass.CreateGlassSurface(
+                _compositor,
+                new Vector2(PillWidth, PillHeight),
+                PillCornerRadius);
+            _pillVisual = pillVisual;
+            ElementCompositionPreview.SetElementChildVisual(PillGlassHost, pillVisual);
+
+            // -- Drawer: glass surface that blooms. Built at expanded size, then
+            //    seeded collapsed by AnimateBloom* on open/close. --
+            var (drawerVisual, drawerGeometry) = LiquidGlass.CreateGlassSurface(
+                _compositor,
+                new Vector2(DrawerWidth, DrawerMaxHeight),
+                DrawerCornerRadius);
+            _drawerVisual = drawerVisual;
+            _drawerGeometry = drawerGeometry;
+            ElementCompositionPreview.SetElementChildVisual(DrawerGlassHost, drawerVisual);
+
+            _glassBuilt = true;
+        }
+        catch
+        {
+            // Composition unavailable: the XAML content layer still renders the
+            // borders/rims so the UI remains usable (verify visually).
+            _glassBuilt = false;
+        }
+    }
+
+    // ---------------------------------------------------------------------
     // Summon / dismiss
     // ---------------------------------------------------------------------
 
-    /// <summary>Show, center on the cursor's monitor, focus the box, play the summon animation.</summary>
+    /// <summary>Show, center on the cursor's monitor, focus the box, reset state.</summary>
     public void Summon()
     {
         ResizeToContent();
@@ -180,6 +297,9 @@ public sealed partial class MainWindow : Window
         QueryBox.Text = string.Empty;
         ViewModel.OnQueryChanged(string.Empty);
 
+        // "All" tab is reselected on every summon.
+        SelectCategory(AllCategory);
+
         QueryBox.Focus(FocusState.Programmatic);
 
         PlaySummonAnimation();
@@ -190,8 +310,7 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            var root = ContentRoot;
-            var visual = ElementCompositionPreview.GetElementVisual(root);
+            var visual = ElementCompositionPreview.GetElementVisual(RootGrid);
             var compositor = visual.Compositor;
 
             var fade = compositor.CreateScalarKeyFrameAnimation();
@@ -210,54 +329,163 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    /// <summary>
+    /// Fade + spring the pill in on summon. The drawer is driven separately by
+    /// the bloom animations off the VM state.
+    /// </summary>
     private void PlaySummonAnimation()
     {
         try
         {
-            var root = ContentRoot;
-            var rootVisual = ElementCompositionPreview.GetElementVisual(root);
+            var rootVisual = ElementCompositionPreview.GetElementVisual(RootGrid);
             var compositor = rootVisual.Compositor;
 
-            // Root opacity 0 -> 1.
+            // Root opacity 0 -> 1 (resets any leftover dismiss fade).
             rootVisual.Opacity = 0f;
             var opacity = compositor.CreateScalarKeyFrameAnimation();
             opacity.InsertKeyFrame(1f, 1f);
-            opacity.Duration = TimeSpan.FromMilliseconds(220);
+            opacity.Duration = TimeSpan.FromMilliseconds(200);
             rootVisual.StartAnimation("Opacity", opacity);
 
-            // Search bar spring scale 0.96 -> 1.0 about its center.
-            var barVisual = ElementCompositionPreview.GetElementVisual(SearchBarHost);
-            barVisual.CenterPoint = new Vector3(
-                (float)(SearchBarHost.ActualWidth / 2),
-                (float)(SearchBarHost.ActualHeight / 2),
+            // Pill spring scale 0.96 -> 1.0 about its center.
+            var pillVisual = ElementCompositionPreview.GetElementVisual(PillRoot);
+            pillVisual.CenterPoint = new Vector3(
+                (float)(PillRoot.ActualWidth / 2),
+                (float)(PillRoot.ActualHeight / 2),
                 0f);
-            barVisual.Scale = new Vector3(0.96f, 0.96f, 1f);
+            pillVisual.Scale = new Vector3(0.96f, 0.96f, 1f);
 
             var spring = compositor.CreateSpringVector3Animation();
             spring.FinalValue = Vector3.One;
             spring.DampingRatio = 0.6f;
             spring.Period = TimeSpan.FromMilliseconds(45);
-            barVisual.StartAnimation("Scale", spring);
-
-            // Results panel translateY + opacity expand.
-            var panelVisual = ElementCompositionPreview.GetElementVisual(ResultsHost);
-            panelVisual.Opacity = 0f;
-            panelVisual.Offset = new Vector3(0f, -8f, 0f);
-
-            var panelFade = compositor.CreateScalarKeyFrameAnimation();
-            panelFade.InsertKeyFrame(1f, 1f);
-            panelFade.Duration = TimeSpan.FromMilliseconds(250);
-            panelVisual.StartAnimation("Opacity", panelFade);
-
-            var slide = compositor.CreateVector3KeyFrameAnimation();
-            slide.InsertKeyFrame(1f, Vector3.Zero);
-            slide.Duration = TimeSpan.FromMilliseconds(250);
-            panelVisual.StartAnimation("Offset", slide);
+            pillVisual.StartAnimation("Scale", spring);
         }
         catch
         {
             // Composition unavailable: ensure the content is at least visible.
-            ContentRoot.Opacity = 1;
+            RootGrid.Opacity = 1;
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Bloom (drawer open / collapse) + content motion
+    // ---------------------------------------------------------------------
+
+    /// <summary>
+    /// Bloom the drawer open to the given content height and fade/slide its
+    /// content in starting at ~70% of the morph so it lands as the drawer
+    /// settles (spec §5 content motion).
+    /// </summary>
+    private void OpenDrawer()
+    {
+        if (!_glassBuilt || _drawerVisual is null || _drawerGeometry is null)
+        {
+            // No composition: just show the content layer directly.
+            DrawerRoot.Visibility = Visibility.Visible;
+            DrawerContent.Opacity = 1;
+            _drawerOpen = true;
+            return;
+        }
+
+        DrawerRoot.Visibility = Visibility.Visible;
+
+        var expandedSize = new Vector2(DrawerWidth, DrawerMaxHeight);
+        // The drawer surface is positioned at the host's origin (the host Grid is
+        // already laid out under the pill with the 6px gap), so it blooms in place.
+        LiquidGlass.AnimateBloomOpen(
+            _drawerVisual,
+            _drawerGeometry,
+            expandedSize,
+            expandedOffset: Vector3.Zero,
+            expandedCornerRadius: DrawerCornerRadius,
+            collapsedOffset: new Vector3((DrawerWidth - 18f) / 2f, 0f, 0f));
+
+        AnimateDrawerContentIn();
+        _drawerOpen = true;
+    }
+
+    /// <summary>Collapse the drawer to the 18px seed circle; hide content first.</summary>
+    private void CollapseDrawer()
+    {
+        if (!_drawerOpen)
+        {
+            DrawerRoot.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        // Content disappears immediately so the morph isn't fighting it.
+        DrawerContent.Opacity = 0;
+
+        if (!_glassBuilt || _drawerVisual is null || _drawerGeometry is null)
+        {
+            DrawerRoot.Visibility = Visibility.Collapsed;
+            _drawerOpen = false;
+            return;
+        }
+
+        try
+        {
+            var compositor = _drawerVisual.Compositor;
+            var batch = compositor.CreateScopedBatch(CompositionBatchTypes.Animation);
+            LiquidGlass.AnimateBloomCollapse(
+                _drawerVisual,
+                _drawerGeometry,
+                collapsedOffset: new Vector3((DrawerWidth - 18f) / 2f, 0f, 0f));
+            batch.Completed += (_, _) => _dispatcher.TryEnqueue(() =>
+            {
+                // Only hide if we didn't re-open in the meantime.
+                if (!_drawerOpen)
+                {
+                    DrawerRoot.Visibility = Visibility.Collapsed;
+                }
+            });
+            batch.End();
+        }
+        catch
+        {
+            DrawerRoot.Visibility = Visibility.Collapsed;
+        }
+
+        _drawerOpen = false;
+    }
+
+    /// <summary>
+    /// Fade in (+slide up ~4px) the drawer's XAML content, delayed to ~70% of the
+    /// ~360ms bloom so it lands as the surface settles.
+    /// </summary>
+    private void AnimateDrawerContentIn()
+    {
+        try
+        {
+            var visual = ElementCompositionPreview.GetElementVisual(DrawerContent);
+            var compositor = visual.Compositor;
+            var delay = TimeSpan.FromMilliseconds(360 * 0.7);
+
+            DrawerContent.Opacity = 0;
+            visual.Offset = new Vector3(0f, 4f, 0f);
+
+            var fade = compositor.CreateScalarKeyFrameAnimation();
+            fade.InsertKeyFrame(1f, 1f);
+            fade.Duration = TimeSpan.FromMilliseconds(160);
+            fade.DelayTime = delay;
+            fade.DelayBehavior = AnimationDelayBehavior.SetInitialValueBeforeDelay;
+
+            var slide = compositor.CreateVector3KeyFrameAnimation();
+            slide.InsertKeyFrame(1f, Vector3.Zero);
+            slide.Duration = TimeSpan.FromMilliseconds(160);
+            slide.DelayTime = delay;
+            slide.DelayBehavior = AnimationDelayBehavior.SetInitialValueBeforeDelay;
+
+            // Keep the XAML Opacity in sync (composition opacity on a XAML host
+            // element is honoured, but set the property too for the no-comp path).
+            DrawerContent.Opacity = 1;
+            visual.StartAnimation("Opacity", fade);
+            visual.StartAnimation("Offset", slide);
+        }
+        catch
+        {
+            DrawerContent.Opacity = 1;
         }
     }
 
@@ -265,26 +493,35 @@ public sealed partial class MainWindow : Window
     // Sizing / centering
     // ---------------------------------------------------------------------
 
+    /// <summary>
+    /// Size the window to hold the pill + gap + max drawer (+ shadow margins),
+    /// scaled by the monitor DPI factor.
+    /// </summary>
     private void ResizeToContent()
     {
         double scale = GetScaleFactor();
-        int widthPx = (int)(WindowWidthDip * scale);
-        // Generous height; content is top-aligned and panels are bounded.
-        int heightPx = (int)(560 * scale);
+
+        // Width: the wider drawer + shadow on both sides.
+        double widthDip = DrawerWidth + ShadowMargin * 2;
+        // Height: pill + gap + max drawer + shadow top/bottom.
+        double heightDip = PillHeight + PillDrawerGap + DrawerMaxHeight + ShadowMargin * 2;
+
+        int widthPx = (int)(widthDip * scale);
+        int heightPx = (int)(heightDip * scale);
         _appWindow.Resize(new SizeInt32(widthPx, heightPx));
     }
 
     private void CenterOnCursorMonitor()
     {
-        // Find the display nearest the current pointer, center within its work area.
+        // Find the display nearest the current pointer, center horizontally and
+        // anchor ~28% down the work area (Spotlight-style).
         DisplayArea area = DisplayArea.GetFromPoint(GetCursorPoint(), DisplayAreaFallback.Primary);
         RectInt32 work = area.WorkArea;
 
         int w = _appWindow.Size.Width;
         int h = _appWindow.Size.Height;
         int x = work.X + (work.Width - w) / 2;
-        // Slightly above vertical center, Spotlight-style.
-        int y = work.Y + (int)((work.Height - h) * 0.30);
+        int y = work.Y + (int)(work.Height * 0.28);
 
         _appWindow.Move(new PointInt32(x, y));
     }
@@ -427,7 +664,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    /// <summary>Lazily resolve and assign the per-row app icon when its Image loads.</summary>
+    /// <summary>Lazily resolve and assign the per-cell app icon when its Image loads.</summary>
     private async void OnRowIconLoaded(object sender, RoutedEventArgs e)
     {
         if (sender is not Image image)
@@ -457,6 +694,166 @@ public sealed partial class MainWindow : Window
     }
 
     private void OnRetryClick(object sender, RoutedEventArgs e) => ViewModel.RetryAsk();
+
+    // ---------------------------------------------------------------------
+    // Category tabs (view-layer filtering; VM contract untouched)
+    // ---------------------------------------------------------------------
+
+    /// <summary>
+    /// Build the tab row once: "All" plus the classifier's ordered categories.
+    /// Each tab is a Button whose Tag carries the category name.
+    /// </summary>
+    private void BuildCategoryTabs()
+    {
+        CategoryTabs.Children.Clear();
+
+        AddCategoryTab(AllCategory);
+        foreach (var category in _classifier.Categories)
+        {
+            AddCategoryTab(category);
+        }
+    }
+
+    private void AddCategoryTab(string category)
+    {
+        var button = new Button
+        {
+            Content = category,
+            Tag = category,
+            Style = Application.Current.Resources["CategoryTabStyle"] as Style,
+        };
+        button.Click += OnCategoryTabClick;
+        CategoryTabs.Children.Add(button);
+    }
+
+    private void OnCategoryTabClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string category })
+        {
+            SelectCategory(category);
+        }
+    }
+
+    /// <summary>
+    /// Set the active category, restyle the tab row, and re-filter the visible
+    /// grid cells. The pinned Ask-AI cell is always visible regardless of tab.
+    /// </summary>
+    private void SelectCategory(string category)
+    {
+        _selectedCategory = category;
+
+        foreach (var child in CategoryTabs.Children)
+        {
+            if (child is Button button)
+            {
+                bool active = (button.Tag as string) == category;
+                button.Background = active
+                    ? (Brush)Application.Current.Resources["TabActiveBrush"]
+                    : new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+                button.Foreground = active
+                    ? (Brush)Application.Current.Resources["GlassTextBrush"]
+                    : (Brush)Application.Current.Resources["GlassSubtleTextBrush"];
+            }
+        }
+
+        ApplyCategoryFilter();
+    }
+
+    /// <summary>
+    /// Show/hide grid cells by category without mutating the VM's ResultRows.
+    /// Apps whose Classify is null appear only under "All"; the Ask-AI cell is
+    /// always shown.
+    /// </summary>
+    private void ApplyCategoryFilter()
+    {
+        for (int i = 0; i < ViewModel.ResultRows.Count; i++)
+        {
+            if (AppsGrid.ContainerFromIndex(i) is not GridViewItem container)
+            {
+                continue;
+            }
+
+            var row = ViewModel.ResultRows[i];
+            container.Visibility = IsRowVisibleInCategory(row)
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+        }
+    }
+
+    private bool IsRowVisibleInCategory(ResultRow row)
+    {
+        // The pinned Ask-AI affordance is always visible.
+        if (row.IsAskAi || row.App is null)
+        {
+            return true;
+        }
+
+        if (_selectedCategory == AllCategory)
+        {
+            return true;
+        }
+
+        return _classifier.Classify(row.App) == _selectedCategory;
+    }
+
+    // ---------------------------------------------------------------------
+    // View-state wiring (driven by ViewModel.State via PropertyChanged)
+    // ---------------------------------------------------------------------
+
+    private void OnViewModelPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(MainViewModel.State))
+        {
+            ApplyState(ViewModel.State);
+        }
+    }
+
+    private void OnResultRowsChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
+    {
+        // Re-apply the category filter as containers are (re)materialized after a
+        // query change. Deferred so the GridView has generated its containers.
+        _dispatcher.TryEnqueue(ApplyCategoryFilter);
+    }
+
+    private void OnCitationsChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
+    {
+        SourcesPanel.Visibility = ViewModel.Citations.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    /// <summary>
+    /// Drive the drawer (bloom open/collapse) and its mutually-exclusive content
+    /// panes from the VM state. Empty -> drawer collapsed (pill only); the other
+    /// states bloom the drawer open with their pane.
+    /// </summary>
+    private void ApplyState(ViewState state)
+    {
+        // Pick the active content pane.
+        AppsPane.Visibility = state is ViewState.Apps ? Visibility.Visible : Visibility.Collapsed;
+        AnswerPane.Visibility = state is ViewState.AiAnswer ? Visibility.Visible : Visibility.Collapsed;
+        ErrorPane.Visibility = state is ViewState.Error ? Visibility.Visible : Visibility.Collapsed;
+
+        if (state is ViewState.Empty)
+        {
+            CollapseDrawer();
+            return;
+        }
+
+        // Apps / AiAnswer / Error all open the drawer.
+        if (!_drawerOpen)
+        {
+            OpenDrawer();
+        }
+        else
+        {
+            // Already open (state switch, e.g. Apps -> AiAnswer): keep content visible.
+            DrawerContent.Opacity = 1;
+        }
+
+        if (state is ViewState.Apps)
+        {
+            ApplyCategoryFilter();
+        }
+    }
 
     // ---------------------------------------------------------------------
     // Settings
@@ -496,72 +893,19 @@ public sealed partial class MainWindow : Window
     }
 
     // ---------------------------------------------------------------------
-    // x:Bind view-state helpers (one-way; updated when ViewModel.State changes)
+    // Win32 interop
     // ---------------------------------------------------------------------
 
     /// <summary>
-    /// Drive the mutually-exclusive result panes from VM state. Cross-fades the
-    /// panel content on state change. Subscribed once from the ctor.
+    /// Minimal Win32 interop: global cursor position (centering) and the layered
+    /// extended-window-style toggle (§7 transparency fallback).
     /// </summary>
-    private void OnViewModelPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
-    {
-        switch (e.PropertyName)
-        {
-            case nameof(MainViewModel.State):
-                ApplyState(ViewModel.State);
-                break;
-            case nameof(MainViewModel.Citations):
-                // Collection identity doesn't change; handled by CollectionChanged below.
-                break;
-        }
-    }
-
-    private void OnCitationsChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
-    {
-        SourcesPanel.Visibility = ViewModel.Citations.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-    }
-
-    private void ApplyState(ViewState state)
-    {
-        // Apps and Empty both live in the ListView region; Empty also shows a hint.
-        ResultsList.Visibility = state is ViewState.Apps ? Visibility.Visible : Visibility.Collapsed;
-        EmptyHint.Visibility = state is ViewState.Empty ? Visibility.Visible : Visibility.Collapsed;
-        ErrorPane.Visibility = state is ViewState.Error ? Visibility.Visible : Visibility.Collapsed;
-
-        bool answer = state is ViewState.AiAnswer;
-        if (answer && AnswerPane.Visibility != Visibility.Visible)
-        {
-            AnswerPane.Visibility = Visibility.Visible;
-            CrossFadeIn(AnswerPane);
-        }
-        else if (!answer)
-        {
-            AnswerPane.Visibility = Visibility.Collapsed;
-        }
-    }
-
-    /// <summary>Simple opacity cross-fade for a panel becoming visible.</summary>
-    private static void CrossFadeIn(UIElement element)
-    {
-        try
-        {
-            var visual = ElementCompositionPreview.GetElementVisual(element);
-            var compositor = visual.Compositor;
-            visual.Opacity = 0f;
-            var fade = compositor.CreateScalarKeyFrameAnimation();
-            fade.InsertKeyFrame(1f, 1f);
-            fade.Duration = TimeSpan.FromMilliseconds(180);
-            visual.StartAnimation("Opacity", fade);
-        }
-        catch
-        {
-            element.Opacity = 1;
-        }
-    }
-
-    /// <summary>Minimal Win32 interop for the global cursor position.</summary>
     private static class NativeMethods
     {
+        public const int GWL_EXSTYLE = -20;
+        public const long WS_EX_LAYERED = 0x80000;
+        public const long WS_EX_TOOLWINDOW = 0x80;
+
         [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
         public struct POINT
         {
@@ -572,5 +916,12 @@ public sealed partial class MainWindow : Window
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
         public static extern bool GetCursorPos(out POINT lpPoint);
+
+        // 64-bit GetWindowLongPtr/SetWindowLongPtr (the app targets win-x64).
+        [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
+        public static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
+        public static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
     }
 }
