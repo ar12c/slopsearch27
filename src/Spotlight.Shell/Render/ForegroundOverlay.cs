@@ -483,9 +483,14 @@ internal sealed class ForegroundOverlay : IDisposable
             // NOT restart its animation, so we only stamp indices >= _trackedRowCount.
             for (int newIdx = _trackedRowCount; newIdx < currentCount; newIdx++)
             {
-                // Stagger: each successive new row starts RevealStagger seconds later,
-                // so if three rows appear in one frame they cascade rather than firing together.
-                float startTime = nowSec + newIdx * RevealStagger;
+                // Stagger: use the index RELATIVE to the batch of newly-arrived rows
+                // (newIdx - _trackedRowCount gives 0, 1, 2, … for this frame's additions)
+                // so the inter-row delay is always one RevealStagger (~50 ms) regardless of
+                // how deep into the answer the row sits. Using the absolute index would give
+                // row 4 → +0.20 s, row 5 → +0.25 s, etc., widening the cascade arbitrarily.
+                // _trackedRowCount here is the pre-growth value because it is updated after
+                // this loop completes.
+                float startTime = nowSec + (newIdx - _trackedRowCount) * RevealStagger;
                 if (newIdx < _rowRevealTimes.Count)
                     _rowRevealTimes[newIdx] = startTime;  // shouldn't happen, but guard
                 else
