@@ -143,8 +143,12 @@ internal sealed class GlassRenderer : IDisposable
     // kBlend / the split is Task 6 — this task is a hard on/off gate.
     public float CornerExponent = 5.0f;   // superellipse exponent for BOTH blobs (~5 = Apple squircle)
     public float CardCornerRadius = 46f;  // card corner radius (px) — softer, larger than the pill rim
-    public float KBlendOpen = 64f;         // smooth-union blend radius (px) when the card is shown: fused but visibly necked
-    public float KBlendClosed = 1f;        // blend radius when idle (effectively no union; only the pill shows)
+    // §13.4: neck intentionally disabled — pill and card render as two DISJOINT clean bodies
+    // with no smooth-union bridge / side-notch. Both values collapse smin() to plain min()
+    // via the max(kBlend, 1e-3) floor in sdBody. The smin/sdBody HLSL code is kept intact
+    // because Task 6 (morph animation) will re-introduce a controlled blend.
+    public float KBlendOpen = 0f;          // 0 => max(0,1e-3)=1e-3 => smin degenerates to min; no neck when card is shown
+    public float KBlendClosed = 0f;        // 0 => same; only the pill renders when idle
 
     // Per-frame body state, set by the host before each RenderFrame via SetBodyGeometry.
     // Defaults: pill centered (legacy behaviour), card collapsed offscreen, gate off.

@@ -212,14 +212,28 @@ float4 PS(VSOut i) : SV_Target
     // only, it never reflects light off its surface.
     outRGB *= (1.0 - EdgeDark * 0.4 * edge);
 
-    // ---- Top gradient (black -> transparent, top to bottom) ------------------
-    // A vertical wash that is solid black at the very top of the pill and clears toward the
-    // foot. Rather than a straight linear ramp, the falloff is EASED (smoothstep): the black
-    // is held rich across the top, then releases through a soft shoulder so the lower body
-    // opens up to the warm backdrop — the Apple look in the reference. TopShade scales it.
-    float topGrad = saturate(1.0 - i.uv.y);                // 1 at top -> 0 at bottom
-    topGrad = smoothstep(0.0, 1.0, topGrad);               // ease: hold black up top, clear gently at the foot
-    outRGB = lerp(outRGB, float3(0.0, 0.0, 0.0), topGrad * TopShade);
+    // ---- Top gradient: reverse-exponential black-top ramp (sec 13.2) ---------
+    // The glass body carries a rich near-black at the crown that decays along a CONVEX
+    // curve toward a faint dark foot -- the Apple Liquid Glass look from the validated demo
+    // (spotlight-demo.html, .glass background-gradient). Alpha profile (t=0 top, t=1 bottom):
+    //
+    //   t=0.00  a=0.970   t=0.18  a=0.905   t=0.44  a=0.630   t=0.72  a=0.295
+    //   t=0.08  a=0.955   t=0.30  a=0.800   t=0.58  a=0.450   t=0.86  a=0.165
+    //                                                t=1.00  a=0.070
+    //
+    // Fitted curve (Gaussian / Weibull stretched-exponential, shape exponent ~2):
+    //   a(t) = 0.97 * exp(-2.368 * t*t)
+    // Matches all 9 demo stops to within +/-0.021; produces the characteristic CONVEX
+    // hold-rich-up-top, release-quickly-through-the-middle, trail-off-at-the-foot shape.
+    // The dark tint color drifts from pure black at the crown to a very dark blue-grey at
+    // the foot (rgba(42,42,52) = float3(0.165,0.165,0.204)) -- matched from the demo stops.
+    // TopShade scales the whole effect: 1.0 = full spec curve, 0 = no gradient.
+    float t         = saturate(i.uv.y);                          // 0 at top, 1 at bottom
+    float gradAlpha = 0.97 * exp(-2.368 * t * t) * TopShade;    // Gaussian decay: convex, matches demo
+    float3 gradColor = lerp(float3(0.0, 0.0, 0.0),              // pure black at the crown
+                            float3(0.165, 0.165, 0.204),         // dark blue-grey at the foot (rgba 42,42,52)
+                            t);
+    outRGB = lerp(outRGB, gradColor, saturate(gradAlpha));
 
     float a = alphaMask;
     return float4(saturate(outRGB) * a, a); // premultiplied for the composition surface
