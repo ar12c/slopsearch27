@@ -3,3 +3,4 @@ obj/
 *.user
 settings.json
 .claude/worktrees/
+.superpowers/
