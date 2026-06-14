@@ -5,30 +5,66 @@ namespace Spotlight.Shell.Render;
 /// fullscreen triangle (the VS synthesizes the triangle from <c>SV_VertexID</c>, so no
 /// vertex/index buffers or input layout are needed). The PS samples the blurred backdrop
 /// (t0) and produces the defining Apple "Liquid Glass" look that the built-in Direct2D
-/// <c>DisplacementMap</c> cannot: edge lensing, prismatic chromatic dispersion, specular
-/// glints on the curved bead, and the dark-top → translucent-bottom tint — written as
-/// premultiplied alpha for the composition surface.
+/// <c>DisplacementMap</c> cannot.
 ///
-/// The constant buffer layout MUST stay in lockstep with
-/// <see cref="GlassRenderer.RefractionParams"/> (16-byte register packing).
+/// Material model (see HANDOFF Problem A):
+///  - <b>Squircle corners</b>: the SDF uses an Lp-norm superellipse (CornerN ≈ 4),
+///    giving the continuous-curvature corner Apple uses everywhere.
+///  - <b>Rounded-glass refraction</b>: the glass is a thick slab whose top is a flat plateau
+///    that rounds over to the rim with a TRUE CIRCULAR FILLET (radius <c>EdgeRadius</c>). The
+///    3D surface normal of that fillet is reconstructed per pixel and the view ray is bent
+///    through it by Snell's law (air->glass, index <c>IOR</c>); the backdrop is sampled along
+///    the refracted ray. Air->glass refraction is bounded by the critical angle, so the bend
+///    saturates at the rim (a realistic lens 'wrap') — no clamp and no mirror fold.
+///  - <b>Content-adaptive tint</b>: the tint alpha tracks backdrop luminance (darkens over
+///    bright content, lifts over dark) so the glass stays legible — Apple's "vibrancy".
+///  - <b>Chromatic dispersion</b>: R/G/B fetched along the displacement at different
+///    magnitudes where the bevel bends light most -> prismatic fringe (wavelength-dependent
+///    refraction, not a reflection).
+///
+/// This material is REFRACTION-ONLY: it bends the backdrop through the glass (lens +
+/// chromatic dispersion) but never reflects light off the surface — there is no specular
+/// glint, environment/Fresnel rim bead, top/rim highlight, or iridescent fringe.
+///
+/// Output is premultiplied alpha for the composition surface. The constant buffer layout
+/// MUST stay in lockstep with <see cref="GlassRenderer.RefractionParams"/> (16-byte
+/// register packing).
 /// </summary>
 internal static class RefractionShader
 {
     public const string Hlsl = @"
 cbuffer Params : register(b0)
 {
-    float2 PillSize;       // pixels (w,h)
-    float  CornerRadius;   // px
-    float  RimWidth;       // px band from the edge where lensing ramps in (~16)
-    float  DispStrength;   // max inward displacement in px near the rim (~16)
-    float  ChromaSpread;   // per-channel dispersion fraction (~0.30)
-    float  SpecStrength;   // specular glint intensity (~0.8)
-    float  Sheen;          // soft rim brightening (~0.18)
-    float2 LightDir;       // 2D light direction (normalized), e.g. (-0.6,-0.8) = upper-left
-    float3 TintTop;        // dark-top tint color (linear-ish, ~0.04,0.04,0.05)
-    float  TintTopA;       // top tint alpha (~0.55)
-    float3 TintBottom;     // bottom tint color (~0.20,0.20,0.22)
-    float  TintBottomA;    // bottom tint alpha (~0.12)
+    float2 PillSize;       // px (w,h)              row0 .xy
+    float  CornerRadius;   // px                    row0 .z
+    float  CornerN;        // superellipse exponent row0 .w  (2=circular, ~4-5=squircle)
+
+    float  EdgeRadius;     // rounded-edge fillet radius (px): flat top rounds over to the rim row1 .x
+    float  DispStrength;   // refraction strength (px the bent ray walks across the thickness)  row1 .y
+    float  ChromaSpread;   // per-channel dispersion fraction                      row1 .z
+    float  SpecStrength;   // specular glint intensity                             row1 .w
+
+    float  SpecPower;      // (unused)                        row2 .x
+    float  Sheen;          // (unused)                        row2 .y
+    float  EdgeDark;       // inner dark line just inside the bright bead (glass thickness) row2 .z
+    float  AdaptStrength;  // content-adaptive tint amount    row2 .w
+
+    float2 LightDir;       // 2D direction from surface toward the light  row3 .xy
+    float  Magnify;        // gentle centre magnification (lens bulge)     row3 .z
+    float  Frost;          // frosted translucency veil (glow over dark)   row3 .w
+
+    float3 TintTop;        // dark-top tint color   row4 .xyz
+    float  TintTopA;       // top tint alpha        row4 .w
+    float3 TintBottom;     // bottom tint color     row5 .xyz
+    float  TintBottomA;    // bottom tint alpha     row5 .w
+
+    float  Iridescence;    // prismatic pink<->cyan rim tint (the Apple fringe)  row6 .x
+    float  FresnelStrength;// omnidirectional rim bead glow (lit 3D edge)         row6 .y
+    float  FresnelPower;   // how tightly the bead concentrates at the edge       row6 .z
+    float  IOR;            // refractive index of the glass (~1.5)               row6 .w
+
+    float  TopShade;       // black->transparent top gradient strength (top edge) row7 .x
+    float3 _pad0;          //                                                     row7 .yzw
 };
 
 Texture2D Backdrop : register(t0);
@@ -45,10 +81,18 @@ VSOut VS(uint id : SV_VertexID)
     return o;
 }
 
-float sdRoundRect(float2 p, float2 halfSize, float r)
+// Lp (Minkowski) norm. n=2 -> Euclidean length (circular corner); n~4-5 -> squircle.
+float lpnorm(float2 v, float n)
+{
+    v = abs(v);
+    return pow(pow(v.x, n) + pow(v.y, n), 1.0 / n);
+}
+
+// Signed distance to a superellipse-cornered rounded rect. <0 inside, 0 at the edge.
+float sdSquircle(float2 p, float2 halfSize, float r, float n)
 {
     float2 q = abs(p) - (halfSize - r);
-    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+    return min(max(q.x, q.y), 0.0) + lpnorm(max(q, 0.0), n) - r;
 }
 
 float4 PS(VSOut i) : SV_Target
@@ -58,50 +102,94 @@ float4 PS(VSOut i) : SV_Target
     float2 p      = px - center;
     float2 halfSz = center;
 
-    float sd = sdRoundRect(p, halfSz, CornerRadius); // <0 inside, 0 at edge
+    float sd = sdSquircle(p, halfSz, CornerRadius, CornerN);
 
-    // Anti-aliased alpha mask for the rounded rect (1px feather).
-    float alphaMask = saturate(0.5 - sd);
+    // Anti-aliased coverage mask. fwidth() gives a screen-space 1px feather, so the curved
+    // capsule ends stay smooth at any DPI/scale instead of stair-stepping.
+    float aaw       = max(fwidth(sd), 1e-4);
+    float alphaMask = saturate(0.5 - sd / aaw);
     if (alphaMask <= 0.0) return float4(0,0,0,0);
 
-    // Outward normal from the SDF gradient.
-    float dxp = sdRoundRect(p + float2(1,0), halfSz, CornerRadius) - sdRoundRect(p - float2(1,0), halfSz, CornerRadius);
-    float dyp = sdRoundRect(p + float2(0,1), halfSz, CornerRadius) - sdRoundRect(p - float2(0,1), halfSz, CornerRadius);
+    // Outward surface normal from the SDF gradient.
+    float dxp = sdSquircle(p + float2(1,0), halfSz, CornerRadius, CornerN)
+              - sdSquircle(p - float2(1,0), halfSz, CornerRadius, CornerN);
+    float dyp = sdSquircle(p + float2(0,1), halfSz, CornerRadius, CornerN)
+              - sdSquircle(p - float2(0,1), halfSz, CornerRadius, CornerN);
     float2 n  = normalize(float2(dxp, dyp) + 1e-5);   // points outward
 
-    // Edge bevel: 1 right at the rim, falling smoothly to 0 once RimWidth inside.
-    // This models a thick rounded glass bead whose surface tilts hardest at the edge.
-    float depth = -sd;                                  // distance inside the glass
-    float edge  = 1.0 - smoothstep(0.0, RimWidth, depth);
-    float bend  = pow(edge, 1.6) * DispStrength;        // strong refraction at the rim
+    // ---- Rounded-glass height field + Snell refraction ----------------------
+    // Model the pill as a thick slab of REAL glass whose top surface is a flat plateau that
+    // ROUNDS OVER to the rim with a TRUE CIRCULAR FILLET of radius R (not a chamfer/bevel).
+    // At each pixel we reconstruct that rounded surface's 3D normal and bend the view ray
+    // through it with Snell's law (air -> glass, index IOR), then sample the backdrop along
+    // the refracted ray. Air->glass refraction is bounded by the critical angle, so the bend
+    // SATURATES toward the rim (a realistic hard lens 'wrap') instead of spiking to infinity
+    // — no clamp, no mirror fold. R == half the short side gives a fully rounded cross-section
+    // (a glass capsule/rod); a smaller R keeps a flat top with rounded edges.
+    float depth = -sd;                                      // px inside the glass (>=0)
+    float R     = min(EdgeRadius, min(halfSz.x, halfSz.y)); // fillet radius, clamped to fit
+    float s     = saturate(depth / R);                      // 0 at rim -> 1 where the flat top begins
+    float sinP  = 1.0 - s;                                  // circular fillet: sin(normal tilt from vertical)
+    float cosP  = sqrt(saturate(1.0 - sinP * sinP));        // vertical component of the surface normal
+    float3 N3   = float3(n * sinP, cosP);                   // unit 3D normal: tilts outward at the rim, straight up on the plateau
+    float  edge = sinP;                                     // 1 at rim -> 0 on the plateau (thickness shading)
 
-    // Refract: bend the backdrop sample inward along the edge normal. A gentle global
-    // magnification (sample pulled toward centre) makes the whole panel read as a lens
-    // bulging the desktop behind it, not a flat blurred cut-out.
-    const float Magnify = 0.05;
+    float3 I = float3(0.0, 0.0, -1.0);                      // view ray looking straight into the glass
+    float3 T = refract(I, N3, 1.0 / IOR);                   // refracted ray (no TIR for air->glass)
+
+    // The refracted ray walks horizontally as it crosses the glass thickness -> the backdrop
+    // displacement. It points inward at the rim (a converging lens edge), so the rim samples
+    // and COMPRESSES the interior content: the rounded-glass wrap. A faint whole-panel
+    // magnification adds a soft lens bulge.
     float2 toCenter = (0.5 - i.uv);
-    float2 dispUV   = (-n) * bend / PillSize + toCenter * Magnify * (0.35 + 0.65 * edge);
+    float2 dispRef  = T.xy * (DispStrength / PillSize);
+    float2 dispUV   = dispRef + toCenter * Magnify;
     float2 baseUV   = i.uv + dispUV;
 
-    // Chromatic dispersion, concentrated at the rim where the glass bends light most:
-    // R/G/B fetched along the displacement at different magnitudes -> prismatic fringe.
-    float  chroma = ChromaSpread * (0.4 + 0.6 * edge);
+    // Chromatic dispersion ALONG the refraction (zero on the clear plateau) -> a subtle
+    // prismatic fringe at the rounded edge where the glass bends light most.
+    float2 chromaOff = dispRef * ChromaSpread;
     float3 refr = float3(
-        Backdrop.Sample(Samp, baseUV + dispUV * chroma).r,
+        Backdrop.Sample(Samp, baseUV + chromaOff).r,
         Backdrop.Sample(Samp, baseUV).g,
-        Backdrop.Sample(Samp, baseUV - dispUV * chroma).b);
+        Backdrop.Sample(Samp, baseUV - chromaOff).b);
 
-    // Tight specular glint where the curved edge faces the light + a faint rim sheen.
-    float ndl   = saturate(dot(n, normalize(LightDir)));
-    float spec  = pow(ndl, 10.0) * edge * SpecStrength;
-    float sheen = edge * edge * Sheen;
-    refr += spec + sheen;
+    // ---- Frosted translucency (the glass body) ------------------------------
+    // A faint milky veil so the pane reads as a slab of glass rather than a bare magnifier.
+    // Strongest over dark backdrop (frosted glass scatters light), fading over bright content.
+    float frostLum = dot(refr, float3(0.2126, 0.7152, 0.0722));
+    refr += Frost * (1.0 - smoothstep(0.0, 0.55, frostLum));
+    refr = saturate(refr);
 
-    // Dark-top -> translucent-bottom tint over the refraction.
-    float  t      = saturate(i.uv.y);
-    float3 tintC  = lerp(TintTop, TintBottom, t);
-    float  tintA  = lerp(TintTopA, TintBottomA, t);
+    // ---- Light glass tint ---------------------------------------------------
+    // A light, mostly-clear tint so the refracted backdrop reads THROUGH the glass — this is
+    // what makes it 'liquid glass' and not a dark slab or a plain magnifier. A gentle vertical
+    // gradient gives the pane subtle body; content-adaptive vibrancy keeps it legible.
+    float  yy    = saturate(i.uv.y);
+    float3 tintC = lerp(TintTop, TintBottom, yy);
+    float  tintA = lerp(TintTopA, TintBottomA, yy);
+
+    float  lum   = dot(refr, float3(0.2126, 0.7152, 0.0722));
+    tintA  = saturate(tintA + saturate(lum - 0.5) * AdaptStrength);   // darken slightly over bright
+    tintC += saturate(0.25 - lum) * (AdaptStrength * 0.5);            // lift slightly over dark
+
     float3 outRGB = lerp(refr, tintC, tintA);
+
+    // ---- Faint edge darkening (glass thickness, NOT a reflection) -----------
+    // A whisper of darkening across the bevel band so the rim reads as the thick edge of a
+    // glass slab — this is absorption through more material at a glancing angle. There is NO
+    // specular glint, rim bead, or directional highlight: this material refracts the backdrop
+    // only, it never reflects light off its surface.
+    outRGB *= (1.0 - EdgeDark * 0.4 * edge);
+
+    // ---- Top gradient (black -> transparent, top to bottom) ------------------
+    // A vertical wash that is solid black at the very top of the pill and clears toward the
+    // foot. Rather than a straight linear ramp, the falloff is EASED (smoothstep): the black
+    // is held rich across the top, then releases through a soft shoulder so the lower body
+    // opens up to the warm backdrop — the Apple look in the reference. TopShade scales it.
+    float topGrad = saturate(1.0 - i.uv.y);                // 1 at top -> 0 at bottom
+    topGrad = smoothstep(0.0, 1.0, topGrad);               // ease: hold black up top, clear gently at the foot
+    outRGB = lerp(outRGB, float3(0.0, 0.0, 0.0), topGrad * TopShade);
 
     float a = alphaMask;
     return float4(saturate(outRGB) * a, a); // premultiplied for the composition surface

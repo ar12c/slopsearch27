@@ -17,8 +17,9 @@ internal static class Program
         try
         {
             using var host = new CompositorHost();
-            // ~1200x104 rounded glass pill, auto-close after 8s.
-            host.Run(width: 1200, height: 104, autoCloseMs: 8000);
+            // Taller, narrower rounded glass pill with a 72px margin for its drop shadow.
+            // Auto-close after 60s (time to screenshot).
+            host.Run(pillWidth: 1040, pillHeight: 150, margin: 72, autoCloseMs: 60000);
             Console.WriteLine("[Spotlight] Completed without fatal error.");
         }
         catch (Exception ex)

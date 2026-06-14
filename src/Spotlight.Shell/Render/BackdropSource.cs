@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 using Windows.Graphics;
@@ -19,14 +20,28 @@ namespace Spotlight.Shell.Render;
 /// context draws with, so captured textures are directly usable as D2D bitmap inputs
 /// (no cross-device copy).
 ///
-/// Polling model (single-threaded, no FrameArrived event): the owner calls
-/// <see cref="TryGetLatestTexture"/> from the compositor UI thread's WM_TIMER tick.
+/// Low-latency model (FREE-THREADED pool + <see cref="Direct3D11CaptureFramePool.FrameArrived"/>):
+/// the capture engine raises FrameArrived on its own worker thread the instant a frame is
+/// produced. We immediately drain to the newest frame and stash it, so the most recent
+/// desktop content is ALWAYS ready before the render tick asks for it — the refraction is not
+/// gated by, or phase-drifting against, the vsync render cadence (which a polled pool causes).
+/// The render thread pulls the stashed frame via <see cref="TryGetLatestTexture"/>.
+///
+/// Because the shared device is written by the WGC capture engine on its worker thread while
+/// the renderer reads it on the UI thread, the owner MUST enable D3D11 multithread protection
+/// (ID3D11Multithread.SetMultithreadProtected) on the immediate context.
 /// </summary>
 internal sealed class BackdropSource : IDisposable
 {
     // WinRT IID of Windows.Graphics.Capture.GraphicsCaptureItem.
     private static readonly Guid IID_GraphicsCaptureItem =
         new("79C3F95B-31F7-4EC2-A464-632EF5D30760");
+
+    // Buffer count for the free-threaded pool. We may hold up to two frames at once — the
+    // newest stashed (_latest) plus the previously-consumed one awaiting disposal (_inFlight,
+    // kept one tick so the GPU copy out of it has certainly finished before its buffer is
+    // recycled) — so the pool needs at least 3 to always have a free buffer to capture into.
+    private const int BufferCount = 3;
 
     private readonly IntPtr _hwnd;
     private readonly IDXGIDevice _dxgiDevice;
@@ -36,6 +51,13 @@ internal sealed class BackdropSource : IDisposable
     private Direct3D11CaptureFramePool? _framePool;
     private GraphicsCaptureSession? _session;
     private SizeInt32 _poolSize;
+
+    // FrameArrived (capture thread) and TryGetLatestTexture (render thread) both touch these.
+    private readonly object _gate = new();
+    private Direct3D11CaptureFrame? _latest;     // newest frame, not yet consumed
+    private Direct3D11CaptureFrame? _inFlight;    // previously-consumed frame, freed next consume
+    private bool _hasNew;
+    private bool _disposed;
 
     private bool _supported;
     private long _frameCount;
@@ -80,27 +102,93 @@ internal sealed class BackdropSource : IDisposable
         _poolSize = _item.Size;
         Log($"GraphicsCaptureItem for monitor 0x{hmon:X} created, size {_poolSize.Width}x{_poolSize.Height}.");
 
-        // 3. Frame pool (NON free-threaded — we poll on the UI thread) + session.
-        _framePool = Direct3D11CaptureFramePool.Create(
+        // 3. FREE-THREADED frame pool: FrameArrived fires on a WGC worker thread the moment a
+        //    frame is captured (no dependence on the UI thread's dispatcher/vsync cadence), so
+        //    we always have the freshest desktop content stashed for the next render tick.
+        _framePool = Direct3D11CaptureFramePool.CreateFreeThreaded(
             _winrtDevice,
             DirectXPixelFormat.B8G8R8A8UIntNormalized,
-            2,
+            BufferCount,
             _poolSize);
+        _framePool.FrameArrived += OnFrameArrived;
 
         _session = _framePool.CreateCaptureSession(_item);
 
         // Best-effort cosmetic option (throws on older builds → ignore).
         try { _session.IsCursorCaptureEnabled = false; } catch { /* older build */ }
 
+        // Remove the yellow WGC capture indicator border (Win11+). Requires borderless
+        // capture access; best-effort so older builds just keep the border.
+        try
+        {
+            var status = GraphicsCaptureAccess
+                .RequestAccessAsync(GraphicsCaptureAccessKind.Borderless)
+                .GetAwaiter().GetResult();
+            _session.IsBorderRequired = false;
+            Log($"Borderless capture requested (access={status}); IsBorderRequired=false set.");
+        }
+        catch (Exception ex)
+        {
+            Log($"Could not disable capture border ({ex.Message}); yellow border may remain.");
+        }
+
         _session.StartCapture();
         _supported = true;
-        Log("Capture session started (B8G8R8A8, 2 buffers, polled).");
+        Log($"Capture session started (B8G8R8A8, {BufferCount} buffers, free-threaded + FrameArrived).");
     }
 
     /// <summary>
-    /// Pulls the most recent captured frame, if one is queued. Returns the full-monitor
-    /// texture as a Vortice <see cref="ID3D11Texture2D"/> (caller disposes it). Returns
-    /// false when no new frame is available yet or capture is unsupported.
+    /// FrameArrived handler — runs on a WGC worker thread. Drains the pool to the NEWEST frame
+    /// produced since the last event and stashes it so the render thread always picks up the
+    /// freshest content. Recreates the pool on a resolution/DPI change.
+    /// </summary>
+    private void OnFrameArrived(Direct3D11CaptureFramePool sender, object args)
+    {
+        // Drain to the newest frame (the engine may have coalesced several since last event).
+        Direct3D11CaptureFrame? newest = null;
+        while (sender.TryGetNextFrame() is { } next)
+        {
+            newest?.Dispose();
+            newest = next;
+        }
+        if (newest is null)
+            return;
+
+        SizeInt32 size = newest.ContentSize;
+        bool recreate = false;
+
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                newest.Dispose();
+                return;
+            }
+            // Replace the stashed newest. The previous _latest, if never consumed, is dropped
+            // here (its buffer returns to the pool); the render thread only ever holds an
+            // independently AddRef'd texture, never the frame, so this is safe.
+            _latest?.Dispose();
+            _latest = newest;
+            _hasNew = true;
+
+            if (size.Width != _poolSize.Width || size.Height != _poolSize.Height)
+            {
+                _poolSize = size;
+                recreate = true;
+            }
+        }
+
+        if (recreate)
+        {
+            Log($"ContentSize changed -> {size.Width}x{size.Height}; recreating frame pool.");
+            _framePool!.Recreate(_winrtDevice, DirectXPixelFormat.B8G8R8A8UIntNormalized, BufferCount, _poolSize);
+        }
+    }
+
+    /// <summary>
+    /// Pulls the most recent captured frame, if a new one has arrived since the last call.
+    /// Returns the full-monitor texture as a Vortice <see cref="ID3D11Texture2D"/> (caller
+    /// disposes it). Returns false when no new frame is available yet or capture is unsupported.
     /// </summary>
     public bool TryGetLatestTexture(out ID3D11Texture2D? texture, out int width, out int height)
     {
@@ -108,36 +196,48 @@ internal sealed class BackdropSource : IDisposable
         width = 0;
         height = 0;
 
-        if (!_supported || _framePool is null)
+        if (!_supported)
             return false;
 
-        using Direct3D11CaptureFrame? frame = _framePool.TryGetNextFrame();
-        if (frame is null)
-            return false;
-
-        SizeInt32 contentSize = frame.ContentSize;
-
-        // Handle resolution / DPI changes: recreate the pool to match.
-        if (contentSize.Width != _poolSize.Width || contentSize.Height != _poolSize.Height)
+        Direct3D11CaptureFrame frame;
+        lock (_gate)
         {
-            Log($"ContentSize changed {_poolSize.Width}x{_poolSize.Height} -> {contentSize.Width}x{contentSize.Height}; recreating frame pool.");
-            _poolSize = contentSize;
-            _framePool.Recreate(_winrtDevice, DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, _poolSize);
+            // Free the frame consumed on the PREVIOUS call now: a full tick has elapsed, so the
+            // GPU copy out of its texture has certainly completed and its buffer can be recycled.
+            _inFlight?.Dispose();
+            _inFlight = null;
+
+            if (!_hasNew || _latest is null)
+                return false;
+
+            frame = _latest;
+            _latest = null;
+            _hasNew = false;
+            _inFlight = frame;   // keep it alive until the next consume (buffer reuse safety)
+
+            // Unwrap the WinRT IDirect3DSurface to a native ID3D11Texture2D while still holding
+            // the gate, so the frame can't be disposed mid-unwrap. This AddRef's a fresh COM
+            // wrapper; the texture stays valid even after the frame is later disposed.
+            var access = frame.Surface.As<Spotlight.Shell.Interop.IDirect3DDxgiInterfaceAccess>();
+            Guid texIid = typeof(ID3D11Texture2D).GUID;
+            access.GetInterface(in texIid, out IntPtr texPtr);
+            texture = new ID3D11Texture2D(texPtr);
+
+            SizeInt32 cs = frame.ContentSize;
+            width = cs.Width;
+            height = cs.Height;
         }
-
-        // Unwrap the WinRT IDirect3DSurface to a native ID3D11Texture2D.
-        var access = frame.Surface.As<Spotlight.Shell.Interop.IDirect3DDxgiInterfaceAccess>();
-        Guid texIid = typeof(ID3D11Texture2D).GUID;
-        access.GetInterface(in texIid, out IntPtr texPtr);
-        texture = new ID3D11Texture2D(texPtr);
-
-        width = contentSize.Width;
-        height = contentSize.Height;
 
         if (_frameCount == 0)
             Log($"captured frame {width}x{height} (first).");
-        else if (_frameCount % 120 == 0)
-            Log($"captured frames: {_frameCount}.");
+        else if (_frameCount % 60 == 0)
+        {
+            // Latency probe: SystemRelativeTime is QPC-based, comparable to Stopwatch's QPC.
+            // "age" = how old the consumed frame is when we pick it up = upstream capture latency.
+            double nowSec = (double)Stopwatch.GetTimestamp() / Stopwatch.Frequency;
+            double ageMs = (nowSec - frame.SystemRelativeTime.TotalSeconds) * 1000.0;
+            Log($"frame #{_frameCount}: capture age {ageMs:F1}ms.");
+        }
         _frameCount++;
 
         return true;
@@ -147,6 +247,16 @@ internal sealed class BackdropSource : IDisposable
 
     public void Dispose()
     {
+        lock (_gate)
+        {
+            _disposed = true;
+            _latest?.Dispose();
+            _latest = null;
+            _inFlight?.Dispose();
+            _inFlight = null;
+        }
+        if (_framePool is not null)
+            _framePool.FrameArrived -= OnFrameArrived;
         try { _session?.Dispose(); } catch { /* ignore */ }
         try { _framePool?.Dispose(); } catch { /* ignore */ }
         _session = null;

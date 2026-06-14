@@ -32,6 +32,45 @@ internal static class Win32
     public const uint WM_DESTROY = 0x0002;
     public const uint WM_CLOSE = 0x0010;
     public const uint WM_TIMER = 0x0113;
+    public const uint WM_HOTKEY = 0x0312;
+    public const uint WM_NCHITTEST = 0x0084;
+    public const uint WM_MOVING = 0x0216;
+    public const uint WM_QUIT = 0x0012;
+    public const uint WM_ENTERSIZEMOVE = 0x0231;
+    public const uint WM_EXITSIZEMOVE = 0x0232;
+
+    // Mouse messages for self-driven (non-modal) window dragging.
+    public const uint WM_MOUSEMOVE = 0x0200;
+    public const uint WM_LBUTTONDOWN = 0x0201;
+    public const uint WM_LBUTTONUP = 0x0202;
+    public const uint WM_CAPTURECHANGED = 0x0215;
+
+    // Message-pump / wait constants for the vsync-paced render loop.
+    public const uint PM_REMOVE = 0x0001;
+    public const uint QS_ALLINPUT = 0x04FF;
+    public const uint MWMO_INPUTAVAILABLE = 0x0004;
+    public const uint INFINITE = 0xFFFFFFFF;
+    public const uint WAIT_OBJECT_0 = 0x00000000;
+
+    // WM_NCHITTEST return codes. Returning HTCAPTION for a press anywhere on the
+    // window makes Windows run its built-in move loop (click-anywhere drag).
+    // HTTRANSPARENT lets the click fall through to whatever is behind the window.
+    public const int HTTRANSPARENT = -1;
+    public const int HTCLIENT = 1;
+    public const int HTCAPTION = 2;
+
+    // Global hotkey modifiers / virtual keys (RegisterHotKey).
+    public const uint MOD_ALT = 0x0001;
+    public const uint MOD_CONTROL = 0x0002;
+    public const uint MOD_SHIFT = 0x0004;
+    public const uint MOD_NOREPEAT = 0x4000;
+    public const uint VK_S = 0x53;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
 
     public const int GWLP_USERDATA = -21;
 
@@ -96,6 +135,13 @@ internal static class Win32
     public static extern bool GetMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
 
     [DllImport("user32.dll")]
+    public static extern bool PeekMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern uint MsgWaitForMultipleObjectsEx(
+        uint nCount, IntPtr[] pHandles, uint dwMilliseconds, uint dwWakeMask, uint dwFlags);
+
+    [DllImport("user32.dll")]
     public static extern bool TranslateMessage(ref MSG lpMsg);
 
     [DllImport("user32.dll")]
@@ -112,6 +158,40 @@ internal static class Win32
 
     [DllImport("user32.dll")]
     public static extern bool KillTimer(IntPtr hWnd, UIntPtr uIDEvent);
+
+    // ---- Mouse capture + window move (custom drag, NO OS modal move loop) -------------
+    // Returning HTCAPTION from WM_NCHITTEST would make Windows run its built-in modal move
+    // loop, which pumps its OWN messages and suspends our vsync-paced render loop — the live
+    // refraction would judder while dragging. Instead we report HTCLIENT, capture the mouse,
+    // and reposition with SetWindowPos so the render loop keeps running at the refresh rate.
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINT
+    {
+        public int X;
+        public int Y;
+    }
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr SetCapture(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool ReleaseCapture();
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool GetCursorPos(out POINT lpPoint);
+
+    // Move-only, non-activating, z-order-preserving reposition.
+    public const uint SWP_NOSIZE = 0x0001;
+    public const uint SWP_NOZORDER = 0x0004;
+    public const uint SWP_NOACTIVATE = 0x0010;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool SetWindowPos(
+        IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
     [DllImport("kernel32.dll")]
     public static extern IntPtr GetModuleHandle(string? lpModuleName);

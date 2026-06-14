@@ -1,0 +1,309 @@
+using System.Numerics;
+
+using Vortice.Mathematics;
+using Vortice.DirectWrite;
+using D2D = Vortice.Direct2D1;
+
+namespace Spotlight.Shell.Render;
+
+/// <summary>
+/// Draws the FOREGROUND of the liquid-glass search pill over the already-rendered dark
+/// glass: the "Search or Ask" placeholder text, an Apple-Intelligence prismatic (rainbow)
+/// caret just before the text, and a microphone glyph on the right.
+///
+/// All geometry is sized relative to the pill height so it scales with the pill. The caller
+/// owns the Direct2D BeginDraw/EndDraw/Present lifecycle and the render target — this class
+/// only issues draw commands inside <see cref="Draw"/>.
+///
+/// Device-INDEPENDENT DirectWrite resources (factory + text formats) and device-DEPENDENT
+/// Direct2D resources (solid + gradient brushes) are created in <see cref="Initialize"/>.
+/// </summary>
+internal sealed class ForegroundOverlay : IDisposable
+{
+    // ---- Placeholder / mic colour: light grey (RGB ~0.80, 0.80, 0.82) ----------
+    private static readonly Color4 TextColor = new(0.80f, 0.80f, 0.82f, 1.0f);
+
+    private const string PlaceholderText = "Search or Ask";
+
+    // Segoe Fluent Icons / Segoe MDL2 microphone glyph.
+    private const string MicGlyph = "";
+
+    // ---- Device-independent (DirectWrite) -------------------------------------
+    private IDWriteFactory? _dwriteFactory;
+    private IDWriteTextFormat? _textFormat;     // placeholder body text
+    private IDWriteTextFormat? _micFormat;      // microphone icon glyph
+    private bool _micFontAvailable;
+
+    // ---- Device-dependent (Direct2D) ------------------------------------------
+    private D2D.ID2D1SolidColorBrush? _textBrush;
+    private D2D.ID2D1GradientStopCollection? _caretStops;
+    private D2D.ID2D1LinearGradientBrush? _caretBrush;
+    // Faint chromatic offset copies of the caret (reddish / bluish) at low opacity.
+    private D2D.ID2D1SolidColorBrush? _caretRedBrush;
+    private D2D.ID2D1SolidColorBrush? _caretBlueBrush;
+    // Fallback mic geometry brush (used only if the icon font is unavailable).
+    private D2D.ID2D1SolidColorBrush? _micGeomBrush;
+
+    private bool _initialized;
+
+    /// <summary>
+    /// Creates the DirectWrite factory + text formats (device-independent) and the
+    /// Direct2D brushes (device-dependent) from the passed-in device context.
+    /// </summary>
+    public void Initialize(D2D.ID2D1DeviceContext ctx)
+    {
+        if (_initialized) return;
+
+        // ---- DirectWrite (device-independent) ---------------------------------
+        _dwriteFactory = DWrite.DWriteCreateFactory<IDWriteFactory>();
+
+        // Placeholder body text: clean system UI font, SemiLight for an Apple-ish feel.
+        // Font size is set per-Draw via layout, but the format needs a baseline size; we
+        // recreate formats lazily in Draw only if the height changes. Here we build with a
+        // nominal size and override the rect-based layout in DrawText (DrawText honours the
+        // format size, so we (re)build formats on first Draw for the real height).
+        // To keep formats stable and avoid per-frame allocation, build with a placeholder
+        // size; Draw recreates them when the height differs from what they were built for.
+        _builtForHeight = -1;
+
+        // ---- Direct2D brushes (device-dependent) ------------------------------
+        _textBrush = ctx.CreateSolidColorBrush(TextColor);
+        _micGeomBrush = ctx.CreateSolidColorBrush(TextColor);
+
+        // Vertical rainbow gradient for the prismatic caret:
+        //   top    -> warm orange/yellow
+        //   middle -> green / cyan
+        //   bottom -> blue / violet
+        var stops = new D2D.GradientStop[]
+        {
+            new() { Position = 0.00f, Color = new Color4(1.00f, 0.62f, 0.18f, 1f) }, // warm orange
+            new() { Position = 0.22f, Color = new Color4(1.00f, 0.86f, 0.25f, 1f) }, // yellow
+            new() { Position = 0.45f, Color = new Color4(0.30f, 0.90f, 0.55f, 1f) }, // green
+            new() { Position = 0.62f, Color = new Color4(0.25f, 0.85f, 0.95f, 1f) }, // cyan
+            new() { Position = 0.82f, Color = new Color4(0.30f, 0.55f, 1.00f, 1f) }, // blue
+            new() { Position = 1.00f, Color = new Color4(0.62f, 0.35f, 1.00f, 1f) }, // violet
+        };
+        _caretStops = ctx.CreateGradientStopCollection(stops);
+
+        // Start/End points are placeholders; updated each Draw to span the caret height.
+        _caretBrush = ctx.CreateLinearGradientBrush(
+            new D2D.LinearGradientBrushProperties
+            {
+                StartPoint = new Vector2(0f, 0f),
+                EndPoint = new Vector2(0f, 1f),
+            },
+            _caretStops);
+
+        // Faint chromatic offset copies (reddish +1px, bluish -1px) at low opacity.
+        _caretRedBrush = ctx.CreateSolidColorBrush(new Color4(1.0f, 0.30f, 0.30f, 0.28f));
+        _caretBlueBrush = ctx.CreateSolidColorBrush(new Color4(0.35f, 0.55f, 1.0f, 0.28f));
+
+        _initialized = true;
+    }
+
+    private int _builtForHeight;
+
+    /// <summary>
+    /// (Re)builds the DirectWrite text formats for the given pill height. Cheap to call;
+    /// only rebuilds when the height changes. Probes for an icon font so the mic falls back
+    /// to drawn geometry if neither Segoe icon font is installed.
+    /// </summary>
+    private void EnsureFormats(int height)
+    {
+        if (_builtForHeight == height && _textFormat is not null) return;
+
+        _textFormat?.Dispose();
+        _micFormat?.Dispose();
+
+        float bodySize = height * 0.30f; // ~45px at h=150
+
+        _textFormat = _dwriteFactory!.CreateTextFormat(
+            "Segoe UI",
+            FontWeight.SemiLight,
+            FontStyle.Normal,
+            FontStretch.Normal,
+            bodySize);
+        // Left-aligned, vertically centred within the layout rect we pass to DrawText.
+        _textFormat.TextAlignment = TextAlignment.Leading;
+        _textFormat.ParagraphAlignment = ParagraphAlignment.Center;
+
+        // Microphone icon. Prefer Segoe Fluent Icons (Win11), fall back to Segoe MDL2
+        // Assets (Win10). If neither is installed, DirectWrite substitutes a font and the
+        // glyph renders as a box — so we probe and use drawn geometry instead in that case.
+        float micSize = height * 0.34f; // ~51px at h=150
+        string iconFamily = "Segoe Fluent Icons";
+        _micFontAvailable = FontFamilyExists(iconFamily);
+        if (!_micFontAvailable)
+        {
+            iconFamily = "Segoe MDL2 Assets";
+            _micFontAvailable = FontFamilyExists(iconFamily);
+        }
+
+        _micFormat = _dwriteFactory!.CreateTextFormat(
+            iconFamily,
+            FontWeight.Normal,
+            FontStyle.Normal,
+            FontStretch.Normal,
+            micSize);
+        _micFormat.TextAlignment = TextAlignment.Center;
+        _micFormat.ParagraphAlignment = ParagraphAlignment.Center;
+
+        _builtForHeight = height;
+    }
+
+    /// <summary>Returns true if a font family is installed in the system font collection.</summary>
+    private bool FontFamilyExists(string family)
+    {
+        try
+        {
+            using IDWriteFontCollection collection = _dwriteFactory!.GetSystemFontCollection(false);
+            return collection.FindFamilyName(family, out uint index) && index != uint.MaxValue;
+        }
+        catch
+        {
+            // If probing fails for any reason, assume present and let DirectWrite substitute.
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Issues the foreground draw commands. The caller must have already set
+    /// <c>ctx.Target</c> to the backbuffer and called <c>ctx.BeginDraw()</c>. This method
+    /// does NOT BeginDraw/EndDraw, set/clear the target, or Clear the surface.
+    /// </summary>
+    public void Draw(D2D.ID2D1DeviceContext ctx, int width, int height)
+    {
+        if (!_initialized) return;
+        EnsureFormats(height);
+
+        float h = height;
+        float w = width;
+
+        // ---- Caret geometry ---------------------------------------------------
+        float caretH = h * 0.42f;            // ~63px
+        float caretW = 4f;                   // ~4px wide, rounded ends
+        float caretCx = h * 0.40f;           // caret centre x — sits just left of the text
+        float caretTop = (h - caretH) * 0.5f;
+        float caretBottom = caretTop + caretH;
+        float caretLeft = caretCx - caretW * 0.5f;
+        float caretRight = caretCx + caretW * 0.5f;
+        float caretRadius = caretW * 0.5f;   // fully rounded ends
+
+        // ---- Text layout rect -------------------------------------------------
+        // Left edge ~ h*0.52 (~78px); vertically centred via ParagraphAlignment.Center.
+        float textLeft = h * 0.52f;
+        float textRight = w - h * 0.5f - h * 0.34f; // leave room before the mic on the right
+        var textRect = new Vortice.RawRectF(textLeft, 0f, textRight, h);
+        ctx.DrawText(PlaceholderText, _textFormat!, textRect, _textBrush!);
+
+        // ---- Prismatic caret --------------------------------------------------
+        // Update the vertical gradient span to the caret's height each frame.
+        _caretBrush!.StartPoint = new Vector2(caretCx, caretTop);
+        _caretBrush!.EndPoint = new Vector2(caretCx, caretBottom);
+
+        // Faint chromatic offset copies (reddish +1px right, bluish -1px left), low opacity.
+        var caretRedRect = new D2D.RoundedRectangle(
+            new Vortice.RawRectF(caretLeft + 1f, caretTop, caretRight + 1f, caretBottom),
+            caretRadius, caretRadius);
+        ctx.FillRoundedRectangle(caretRedRect, _caretRedBrush!);
+
+        var caretBlueRect = new D2D.RoundedRectangle(
+            new Vortice.RawRectF(caretLeft - 1f, caretTop, caretRight - 1f, caretBottom),
+            caretRadius, caretRadius);
+        ctx.FillRoundedRectangle(caretBlueRect, _caretBlueBrush!);
+
+        // Crisp, bright rainbow bar on top.
+        var caretRect = new D2D.RoundedRectangle(
+            new Vortice.RawRectF(caretLeft, caretTop, caretRight, caretBottom),
+            caretRadius, caretRadius);
+        ctx.FillRoundedRectangle(caretRect, _caretBrush!);
+
+        // ---- Microphone (right side) ------------------------------------------
+        // Right edge ~ x = w - h*0.5 (~width-75); centred vertically.
+        float micSize = h * 0.34f;
+        float micRightEdge = w - h * 0.5f;
+        float micLeft = micRightEdge - micSize;
+        var micRect = new Vortice.RawRectF(micLeft, 0f, micRightEdge, h);
+
+        if (_micFontAvailable)
+        {
+            ctx.DrawText(MicGlyph, _micFormat!, micRect, _textBrush!);
+        }
+        else
+        {
+            DrawMicGeometry(ctx, micLeft, micRightEdge, h, micSize);
+        }
+    }
+
+    /// <summary>
+    /// Geometry fallback for the microphone when no Segoe icon font is installed: a
+    /// rounded-rect capsule body, an arc cradle, a short stem, and a base line — all in the
+    /// light-grey text colour. Drawn with the device context's stroke primitives.
+    /// </summary>
+    private void DrawMicGeometry(D2D.ID2D1DeviceContext ctx, float left, float right, float h, float micSize)
+    {
+        var brush = _micGeomBrush!;
+        float cx = (left + right) * 0.5f;
+        float cy = h * 0.5f;
+
+        float bodyW = micSize * 0.42f;
+        float bodyH = micSize * 0.62f;
+        float bodyTop = cy - micSize * 0.46f;
+        float bodyBottom = bodyTop + bodyH;
+        float bodyLeft = cx - bodyW * 0.5f;
+        float bodyRight = cx + bodyW * 0.5f;
+        float bodyRadius = bodyW * 0.5f;
+        float stroke = MathF.Max(2f, micSize * 0.055f);
+
+        // Capsule body (filled).
+        var body = new D2D.RoundedRectangle(
+            new Vortice.RawRectF(bodyLeft, bodyTop, bodyRight, bodyBottom),
+            bodyRadius, bodyRadius);
+        ctx.FillRoundedRectangle(body, brush);
+
+        // Arc cradle (open U beneath the body) built as a path geometry.
+        float cradleR = bodyW * 0.95f;
+        float cradleCy = bodyBottom - bodyW * 0.15f;
+        using (var cradle = ctx.Factory.CreatePathGeometry())
+        {
+            using (var sink = cradle.Open())
+            {
+                sink.BeginFigure(new Vector2(cx - cradleR, cradleCy), D2D.FigureBegin.Hollow);
+                sink.AddArc(new D2D.ArcSegment
+                {
+                    Point = new Vector2(cx + cradleR, cradleCy),
+                    Size = new Vortice.Mathematics.Size(cradleR, cradleR),
+                    RotationAngle = 0f,
+                    SweepDirection = D2D.SweepDirection.CounterClockwise,
+                    ArcSize = D2D.ArcSize.Small,
+                });
+                sink.EndFigure(D2D.FigureEnd.Open);
+                sink.Close();
+            }
+            ctx.DrawGeometry(cradle, brush, stroke);
+        }
+
+        // Short vertical stem from the cradle down to the base.
+        float stemTop = cradleCy + cradleR * 0.18f;
+        float baseY = cy + micSize * 0.5f;
+        ctx.DrawLine(new Vector2(cx, stemTop), new Vector2(cx, baseY), brush, stroke);
+
+        // Base line.
+        float baseHalf = bodyW * 0.6f;
+        ctx.DrawLine(new Vector2(cx - baseHalf, baseY), new Vector2(cx + baseHalf, baseY), brush, stroke);
+    }
+
+    public void Dispose()
+    {
+        _micGeomBrush?.Dispose();
+        _caretBlueBrush?.Dispose();
+        _caretRedBrush?.Dispose();
+        _caretBrush?.Dispose();
+        _caretStops?.Dispose();
+        _textBrush?.Dispose();
+        _micFormat?.Dispose();
+        _textFormat?.Dispose();
+        _dwriteFactory?.Dispose();
+        _initialized = false;
+    }
+}

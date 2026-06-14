@@ -1,5 +1,7 @@
 using System.Numerics;
 using System.Runtime.InteropServices;
+using System.IO;
+using System.Diagnostics;
 using Windows.UI.Composition;
 using WinRT;
 
@@ -30,11 +32,14 @@ internal sealed class GlassRenderer : IDisposable
     private readonly int _width;
     private readonly int _height;
     private readonly IntPtr _hwnd;
+    private readonly int _cropOffsetX;  // pill's offset inside the (padded) window, px
+    private readonly int _cropOffsetY;
 
     private ID3D11Device? _d3dDevice;
     private IDXGIDevice? _dxgiDevice;
     private IDXGIFactory2? _dxgiFactory;
     private IDXGISwapChain1? _swapChain;
+    private IDXGISwapChain2? _swapChain2;   // for frame-latency waitable pacing
 
     private D2D.ID2D1Device? _d2dDevice;
     private D2D.ID2D1DeviceContext? _d2dContext;
@@ -48,6 +53,13 @@ internal sealed class GlassRenderer : IDisposable
     private ID3D11Texture2D? _blurTex;           // blurred+saturated backdrop (RT|SRV)
     private D2D.ID2D1Bitmap1? _cropTarget;       // D2D target wrapping _cropTex (effect source)
     private D2D.ID2D1Bitmap1? _blurTarget;       // D2D target wrapping _blurTex (effect dest)
+    private D2D.ID2D1Bitmap1? _backbufferTarget; // D2D target wrapping swapchain buffer 0 (overlay)
+
+    // Render-cost probe: accumulates the CPU time spent building each live frame (the work the
+    // vsync-blocking Present excludes), logged every 60 frames. This is how stale the latched
+    // capture gets before we hand the frame to the compositor — smaller = fresher glass.
+    private long _renderTicksAccum;
+    private int _renderSamples;
     private ID3D11ShaderResourceView? _blurSrv;  // SRV over _blurTex (t0), cached
     private ID3D11RenderTargetView? _backbufferRtv;
     private ID3D11VertexShader? _vertexShader;
@@ -56,25 +68,62 @@ internal sealed class GlassRenderer : IDisposable
     private ID3D11SamplerState? _sampler;
     private bool _shaderReady;
 
+    // ---- Offscreen capture (for screenshots; the overlay is WDA_EXCLUDEFROMCAPTURE
+    //      so the OS snipping tools cannot see it). The glass is re-rendered into an
+    //      owned texture, then composited over the sharp desktop crop on the CPU and
+    //      written to a BMP. Created lazily on the first SaveCompositeBmp call.
+    private ID3D11Texture2D? _captureTex;        // glass rendered here (RT|SRV)
+    private ID3D11RenderTargetView? _captureRtv;
+    private ID3D11Texture2D? _glassStaging;      // CPU-readable copy of _captureTex
+    private ID3D11Texture2D? _cropStaging;       // CPU-readable copy of _cropTex
+    private long _dumpCount;
+
     // Live-capture pipeline (cached across frames for performance).
     private BackdropSource? _backdrop;
+    // Owned copy of the most recent full-monitor capture. WGC is change-driven (no frames
+    // while the desktop is static), so we cache the latest capture and re-crop/re-render from
+    // it every tick — otherwise dragging the pill over unchanging content freezes the glass.
+    private ID3D11Texture2D? _monitorCacheTex;
+    private bool _haveCache;
     private D2DEffects.GaussianBlur? _blur;
     private D2DEffects.Saturation? _saturation;
+
+    // Foreground: "Search or Ask" text + prismatic caret + mic glyph, drawn (D2D/DWrite)
+    // over the finished glass each frame.
+    private ForegroundOverlay? _overlay;
 
     private bool _drawnOnce;
     private long _presentCount;
 
     // ---- Tunables (cbuffer Params; defaults per the Liquid Glass brief) -------
-    public float RimWidth = 36f;
-    public float DispStrength = 28f;
-    public float ChromaSpread = 0.40f;
-    public float SpecStrength = 0.45f;
-    public float Sheen = 0.06f;
-    public Vector2 LightDir = new(-0.6f, -0.8f);
-    public Vector3 TintTop = new(0.04f, 0.04f, 0.05f);
-    public float TintTopA = 0.30f;
-    public Vector3 TintBottom = new(0.20f, 0.20f, 0.22f);
-    public float TintBottomA = 0.05f;
+    public float CornerRadiusMax = 9999f; // no cap; corner radius is always height/2 -> full capsule
+    public float CornerN = 2.0f;          // 2 = true circular corners -> capsule (circle + rectangle)
+    public float EdgeRadius = 36f;        // rounded-edge fillet radius (px): the flat top ROUNDS OVER to the rim over this radius. Auto-clamped to half the short side, so a big value = a fully rounded glass cross-section (capsule/rod)
+    public float DispStrength = 75f;      // refraction strength: how far (px) the Snell-bent ray walks across the glass thickness — higher = thicker glass / stronger edge wrap
+    public float ChromaSpread = 0.22f;    // per-channel dispersion at the rim (prismatic refraction fringe)
+    public float SpecStrength = 0.0f;     // unused — no reflection
+    public float SpecPower = 26f;         // unused
+    public float Sheen = 0.0f;            // unused
+    public float EdgeDark = 0.20f;        // faint bevel-band darkening (glass thickness — absorption, not a reflection)
+    public float AdaptStrength = 0.20f;   // content-adaptive tint amount (gentle)
+    public Vector2 LightDir = new(-0.55f, -0.83f); // unused — no reflection
+    public float Magnify = 0.0f;          // no whole-panel magnification — the centre samples the backdrop 1:1; only the rounded edges refract
+    public float Frost = 0.05f;           // faint frosted veil so the body reads as glass, not a bare lens
+    // Light, mostly-clear glass tint so the refracted backdrop reads THROUGH the pane (liquid
+    // glass), top slightly cooler/brighter than the foot. Low alpha = clear, not a dark slab.
+    public Vector3 TintTop = new(0.88f, 0.90f, 0.96f); // faint cool-white head
+    public float TintTopA = 0.06f;        // clear glass — backdrop refracts through
+    public Vector3 TintBottom = new(0.82f, 0.84f, 0.90f); // faint cool-white foot
+    public float TintBottomA = 0.03f;     // even clearer foot
+    public float Iridescence = 0.0f;      // unused
+    public float FresnelStrength = 0.0f;  // unused — no rim bead / reflection
+    public float FresnelPower = 6.0f;     // unused
+    // Rounded-glass refraction is modelled with a true circular fillet + Snell's law (see
+    // RefractionShader). IOR is the glass refractive index (~1.5 = common glass; higher =
+    // stronger bend). The critical angle bounds the bend at the rim, so there is no fold.
+    public float IOR = 1.5f;
+
+    public float TopShade = 1.0f;         // black->transparent top gradient: solid black at the top, clear by 80% of the height
 
     /// <summary>
     /// Mirrors the HLSL <c>cbuffer Params</c> exactly (16-byte register packing). Each
@@ -83,29 +132,48 @@ internal sealed class GlassRenderer : IDisposable
     [StructLayout(LayoutKind.Sequential)]
     private struct RefractionParams
     {
-        public Vector2 PillSize;   // row 0: .xy
-        public float CornerRadius; // row 0: .z
-        public float RimWidth;     // row 0: .w
-        public float DispStrength; // row 1: .x
-        public float ChromaSpread; // row 1: .y
-        public float SpecStrength; // row 1: .z
-        public float Sheen;        // row 1: .w
-        public Vector2 LightDir;   // row 2: .xy
-        public float _pad0;        // row 2: .z (LightDir is float2; pad to keep TintTop on its own float3 within row)
-        public float _pad1;        // row 2: .w
-        public Vector3 TintTop;    // row 3: .xyz
-        public float TintTopA;     // row 3: .w
-        public Vector3 TintBottom; // row 4: .xyz
-        public float TintBottomA;  // row 4: .w
+        public Vector2 PillSize;     // row 0: .xy
+        public float CornerRadius;   // row 0: .z
+        public float CornerN;        // row 0: .w
+        public float EdgeRadius;     // row 1: .x
+        public float DispStrength;   // row 1: .y
+        public float ChromaSpread;   // row 1: .z
+        public float SpecStrength;   // row 1: .w
+        public float SpecPower;      // row 2: .x
+        public float Sheen;          // row 2: .y
+        public float EdgeDark;       // row 2: .z
+        public float AdaptStrength;  // row 2: .w
+        public Vector2 LightDir;     // row 3: .xy
+        public float Magnify;        // row 3: .z
+        public float Frost;          // row 3: .w
+        public Vector3 TintTop;      // row 4: .xyz
+        public float TintTopA;       // row 4: .w
+        public Vector3 TintBottom;   // row 5: .xyz
+        public float TintBottomA;    // row 5: .w
+        public float Iridescence;     // row 6: .x
+        public float FresnelStrength; // row 6: .y
+        public float FresnelPower;    // row 6: .z
+        public float IOR;            // row 6: .w
+        public float TopShade;        // row 7: .x
+        public Vector3 _pad0;         // row 7: .yzw
     }
 
     public ICompositionSurface Surface { get; private set; } = null!;
 
-    public GlassRenderer(int width, int height, IntPtr hwnd)
+    /// <summary>
+    /// Win32 handle the host message loop waits on to pace rendering to the compositor's
+    /// vsync clock (the swapchain's frame-latency waitable object). <see cref="IntPtr.Zero"/>
+    /// if the waitable object could not be created (host falls back to a timer).
+    /// </summary>
+    public IntPtr FrameLatencyWaitableHandle { get; private set; }
+
+    public GlassRenderer(int width, int height, IntPtr hwnd, int cropOffsetX = 0, int cropOffsetY = 0)
     {
         _width = width;
         _height = height;
         _hwnd = hwnd;
+        _cropOffsetX = cropOffsetX;
+        _cropOffsetY = cropOffsetY;
     }
 
     /// <summary>
@@ -120,6 +188,18 @@ internal sealed class GlassRenderer : IDisposable
         CreatePrivateTextures();
         CreateEffectGraph();
         TryCreateShaderPass();
+
+        try
+        {
+            _overlay = new ForegroundOverlay();
+            _overlay.Initialize(_d2dContext!);
+            Log("ForegroundOverlay initialized (Search-or-Ask text + caret + mic).");
+        }
+        catch (Exception ex)
+        {
+            _overlay = null;
+            Log($"ForegroundOverlay init failed ({ex.Message}); rendering glass without foreground.");
+        }
 
         _backdrop = new BackdropSource(_dxgiDevice!, _hwnd);
         try
@@ -148,6 +228,16 @@ internal sealed class GlassRenderer : IDisposable
         Log("D3D11 hardware device created (BgraSupport).");
 
         _d3dContext = _d3dDevice!.ImmediateContext;
+
+        // The shared device is written by the WGC capture engine on its own worker thread
+        // (BackdropSource uses a free-threaded frame pool) while this immediate context reads
+        // those frames on the render thread. Turn on D3D11 multithread protection so concurrent
+        // access to the device/context is serialized internally (no corruption / debug-layer
+        // CORRUPTED_MULTITHREADING). Cheap; the flag persists on the context after we release
+        // the wrapper.
+        using (var mt = _d3dContext.QueryInterface<ID3D11Multithread>())
+            mt.SetMultithreadProtected(true);
+
         _dxgiDevice = _d3dDevice!.QueryInterface<IDXGIDevice>();
 
         using var adapter = _dxgiDevice.GetAdapter();
@@ -165,11 +255,19 @@ internal sealed class GlassRenderer : IDisposable
             Scaling = Scaling.Stretch,
             SwapEffect = SwapEffect.FlipSequential,
             AlphaMode = Vortice.DXGI.AlphaMode.Premultiplied,
-            Flags = SwapChainFlags.None,
+            // Frame-latency waitable object: lets the render loop pace itself to the
+            // compositor's vsync clock (match the display refresh rate) with low latency.
+            Flags = SwapChainFlags.FrameLatencyWaitableObject,
         };
 
         _swapChain = _dxgiFactory.CreateSwapChainForComposition(_d3dDevice!, desc);
-        Log($"Composition swapchain created {_width}x{_height} (B8G8R8A8 premultiplied, flip-sequential).");
+
+        // Cap buffered present latency to a single frame (DXGI defaults to up to 3), and grab
+        // the waitable handle the host loop blocks on so live content tracks the refresh rate.
+        _swapChain2 = _swapChain.QueryInterface<IDXGISwapChain2>();
+        _swapChain2.MaximumFrameLatency = 1;
+        FrameLatencyWaitableHandle = _swapChain2.FrameLatencyWaitableObject;
+        Log($"Composition swapchain created {_width}x{_height} (B8G8R8A8 premultiplied, flip-sequential, frame-latency waitable; max latency 1).");
     }
 
     private void CreateD2DDevice()
@@ -187,7 +285,22 @@ internal sealed class GlassRenderer : IDisposable
     {
         using var backBuffer = _swapChain!.GetBuffer<ID3D11Texture2D>(0);
         _backbufferRtv = _d3dDevice!.CreateRenderTargetView(backBuffer);
-        Log("Backbuffer ID3D11RenderTargetView created for the shader pass.");
+
+        // Cache a D2D target bitmap over the SAME backbuffer. With the flip model, buffer 0 is
+        // stable for the swapchain's lifetime (it's why the RTV above is created once), so this
+        // never needs recreating. The foreground overlay draws into it every frame; building it
+        // once removes a per-frame GetBuffer + CreateBitmapFromDxgiSurface allocation from the
+        // hot path, so the frame is submitted sooner and the latched capture stays fresher.
+        using var backSurface = _swapChain!.GetBuffer<IDXGISurface>(0);
+        var bmpProps = new D2D.BitmapProperties1
+        {
+            PixelFormat = new Vortice.DCommon.PixelFormat(Format.B8G8R8A8_UNorm, Vortice.DCommon.AlphaMode.Premultiplied),
+            DpiX = 96f,
+            DpiY = 96f,
+            BitmapOptions = D2D.BitmapOptions.Target | D2D.BitmapOptions.CannotDraw,
+        };
+        _backbufferTarget = _d2dContext!.CreateBitmapFromDxgiSurface(backSurface, bmpProps);
+        Log("Backbuffer ID3D11RenderTargetView + cached D2D overlay target created.");
     }
 
     /// <summary>
@@ -315,34 +428,91 @@ internal sealed class GlassRenderer : IDisposable
     }
 
     /// <summary>
-    /// Refreshes the glass from the live desktop. Called every compositor tick. Falls back
-    /// to the static gradient until the first captured frame arrives.
+    /// Refreshes the glass from the live desktop. Called every compositor tick. The latest
+    /// capture is cached in an owned texture; the pill region is re-cropped and re-rendered
+    /// EVERY tick (even with no new capture frame) so the glass tracks the moving pill over a
+    /// static desktop. Falls back to the static gradient until the first frame arrives.
     /// </summary>
     public void RenderFrame()
     {
-        ID3D11Texture2D? captured = null;
-        bool gotFrame = _backdrop is not null
-            && _backdrop.TryGetLatestTexture(out captured, out _, out _);
-
-        if (!gotFrame)
+        // Refresh the cached full-monitor capture if a new frame arrived.
+        if (_backdrop is not null
+            && _backdrop.TryGetLatestTexture(out ID3D11Texture2D? captured, out _, out _))
         {
-            if (!_drawnOnce)
+            using (captured)
             {
-                DrawStaticFallback();
-                Present();
+                EnsureMonitorCache(captured!);
+                _d3dContext!.CopyResource(_monitorCacheTex!, captured!);
+                _haveCache = true;
             }
+        }
+
+        if (!_haveCache)
+        {
+            // No capture yet: draw the static fallback and present every tick so the vsync
+            // wait loop stays paced (a no-op return would leave the waitable signalled and
+            // busy-spin the host loop until the first frame arrives).
+            DrawStaticFallback();
+            Present();
             return;
         }
 
-        try
+        // Re-crop the current pill region from the cached frame and re-render, so the glass
+        // tracks the pill smoothly regardless of whether a fresh capture frame arrived.
+        long t0 = Stopwatch.GetTimestamp();
+        DrawLiveGlass(_monitorCacheTex!);
+        RecordFrameTime(t0);   // CPU cost of building the frame; excludes the vsync-blocking Present
+        Present();
+    }
+
+    /// <summary>
+    /// Accumulates the CPU build cost of a live frame and logs the rolling average every 60
+    /// frames. This is the window between latching the capture and submitting the frame — the
+    /// part of end-to-end latency we control (the rest is the fixed compositor cycle).
+    /// </summary>
+    private void RecordFrameTime(long startTicks)
+    {
+        _renderTicksAccum += Stopwatch.GetTimestamp() - startTicks;
+        if (++_renderSamples >= 60)
         {
-            DrawLiveGlass(captured!);
-            Present();
+            double avgMs = (double)_renderTicksAccum / Stopwatch.Frequency / _renderSamples * 1000.0;
+            Log($"render build avg {avgMs:F2}ms over {_renderSamples} frames.");
+            _renderTicksAccum = 0;
+            _renderSamples = 0;
         }
-        finally
+    }
+
+    /// <summary>
+    /// Creates (or recreates, on a resolution/format change) the owned full-monitor texture
+    /// that the latest WGC capture is copied into. Cropping reads from this cache so the
+    /// refraction can be re-rendered every tick without a fresh capture frame.
+    /// </summary>
+    private void EnsureMonitorCache(ID3D11Texture2D captured)
+    {
+        var desc = captured.Description;
+        if (_monitorCacheTex is not null)
         {
-            captured!.Dispose();
+            var cur = _monitorCacheTex.Description;
+            if (cur.Width == desc.Width && cur.Height == desc.Height && cur.Format == desc.Format)
+                return;
+            _monitorCacheTex.Dispose();
+            _monitorCacheTex = null;
         }
+
+        _monitorCacheTex = _d3dDevice!.CreateTexture2D(new Texture2DDescription
+        {
+            Width = desc.Width,
+            Height = desc.Height,
+            MipLevels = 1,
+            ArraySize = 1,
+            Format = desc.Format,
+            SampleDescription = new SampleDescription(1, 0),
+            Usage = ResourceUsage.Default,
+            BindFlags = BindFlags.ShaderResource,
+            CPUAccessFlags = CpuAccessFlags.None,
+            MiscFlags = ResourceOptionFlags.None,
+        });
+        Log($"monitor cache texture created {desc.Width}x{desc.Height} ({desc.Format}).");
     }
 
     private void DrawLiveGlass(ID3D11Texture2D capturedTexture)
@@ -364,11 +534,31 @@ internal sealed class GlassRenderer : IDisposable
 
         // 3. Custom refraction pass writes the swapchain backbuffer directly.
         if (_shaderReady)
-            RunShaderPass();
+            RunShaderPass(_backbufferRtv!);
         else
             DrawLegacyComposite(); // shader compile failed -> safe D2D fallback
 
+        // 4. Foreground (text + caret + mic) composited over the glass via D2D, into the cached
+        //    backbuffer target (no per-frame surface wrap).
+        DrawOverlay(_backbufferTarget!);
+
         _drawnOnce = true;
+    }
+
+    /// <summary>
+    /// Draws the foreground overlay (text + prismatic caret + mic) over whatever is already in
+    /// the given D2D target (SourceOver). The live path passes the cached backbuffer target so
+    /// no surface is wrapped per frame.
+    /// </summary>
+    private void DrawOverlay(D2D.ID2D1Bitmap1 target)
+    {
+        if (_overlay is null) return;
+
+        _d2dContext!.Target = target;
+        _d2dContext!.BeginDraw();
+        _overlay.Draw(_d2dContext!, _width, _height);
+        _d2dContext!.EndDraw();
+        _d2dContext!.Target = null;
     }
 
     /// <summary>
@@ -377,10 +567,9 @@ internal sealed class GlassRenderer : IDisposable
     /// dispersion, specular, and tint, writing premultiplied output for the composition
     /// surface.
     /// </summary>
-    private void RunShaderPass()
+    private void RunShaderPass(ID3D11RenderTargetView rtv)
     {
         var ctx = _d3dContext!;
-        var rtv = _backbufferRtv!;
         var srv = _blurSrv!;
 
         UpdateParamsBuffer();
@@ -410,17 +599,28 @@ internal sealed class GlassRenderer : IDisposable
         var p = new RefractionParams
         {
             PillSize = new Vector2(_width, _height),
-            CornerRadius = MathF.Min(40f, _height / 2f),
-            RimWidth = RimWidth,
+            CornerRadius = MathF.Min(CornerRadiusMax, _height / 2f),
+            CornerN = CornerN,
+            EdgeRadius = EdgeRadius,
             DispStrength = DispStrength,
             ChromaSpread = ChromaSpread,
             SpecStrength = SpecStrength,
+            SpecPower = SpecPower,
             Sheen = Sheen,
+            EdgeDark = EdgeDark,
+            AdaptStrength = AdaptStrength,
             LightDir = Vector2.Normalize(LightDir),
+            Magnify = Magnify,
+            Frost = Frost,
             TintTop = TintTop,
             TintTopA = TintTopA,
             TintBottom = TintBottom,
             TintBottomA = TintBottomA,
+            Iridescence = Iridescence,
+            FresnelStrength = FresnelStrength,
+            FresnelPower = FresnelPower,
+            IOR = IOR,
+            TopShade = TopShade,
         };
 
         var mapped = _d3dContext!.Map(_paramsBuffer!, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
@@ -452,8 +652,8 @@ internal sealed class GlassRenderer : IDisposable
                 originX = mi.rcMonitor.Left;
                 originY = mi.rcMonitor.Top;
             }
-            left = wr.Left - originX;
-            top = wr.Top - originY;
+            left = wr.Left - originX + _cropOffsetX;
+            top = wr.Top - originY + _cropOffsetY;
         }
 
         // Clamp so [left, left+_width) x [top, top+_height) stays inside the monitor texture.
@@ -476,7 +676,7 @@ internal sealed class GlassRenderer : IDisposable
         ctx.Target = null;
 
         if (_shaderReady)
-            RunShaderPass();
+            RunShaderPass(_backbufferRtv!);
         else
             DrawLegacyComposite();
     }
@@ -520,24 +720,127 @@ internal sealed class GlassRenderer : IDisposable
 
         ctx.DrawImage(_saturation!.Output, D2D.InterpolationMode.Linear, D2D.CompositeMode.SourceOver);
 
-        var stops = new[]
-        {
-            new D2D.GradientStop { Position = 0.0f, Color = new Color4(TintTop.X, TintTop.Y, TintTop.Z, 0.92f) },
-            new D2D.GradientStop { Position = 1.0f, Color = new Color4(TintBottom.X, TintBottom.Y, TintBottom.Z, 0.28f) },
-        };
-        using var stopCollection = ctx.CreateGradientStopCollection(stops);
-        using var fillBrush = ctx.CreateLinearGradientBrush(
-            new D2D.LinearGradientBrushProperties
-            {
-                StartPoint = new Vector2(0f, 0f),
-                EndPoint = new Vector2(0f, h),
-            },
-            stopCollection);
-        ctx.FillRoundedRectangle(rounded, fillBrush);
+        // The glass tint is applied entirely inside the refraction shader (TintTopA/TintBottomA).
+        // The heavy D2D overlay gradient that used to sit on top of it was removed so the bar
+        // reads as clear glass without a dark wash.
 
         ctx.PopLayer();
         ctx.EndDraw();
         ctx.Target = null;
+    }
+
+    /// <summary>
+    /// Renders the current glass into an owned texture, composites it over the SHARP
+    /// desktop crop on the CPU (premultiplied-over), and writes a PNG. This is the only way
+    /// to "screenshot" the overlay: the window is WDA_EXCLUDEFROMCAPTURE, so the OS snipping
+    /// tools see straight through it. The result is pixel-accurate to what DWM composites on
+    /// screen for the pill region.
+    /// </summary>
+    public string? SaveCompositePng(string path)
+    {
+        if (!_shaderReady || !_drawnOnce)
+        {
+            Log("SaveCompositePng skipped: shader not ready or no frame drawn yet.");
+            return null;
+        }
+
+        EnsureCaptureResources();
+
+        // Re-run the pass into our own texture (the flip-model backbuffer is not reliably
+        // readable after Present); _blurTex/_cropTex still hold the latest captured frame.
+        RunShaderPass(_captureRtv!);
+        // On-demand preview path: wrap the capture surface as a one-shot D2D target (the
+        // per-frame path uses the cached _backbufferTarget instead).
+        var capProps = new D2D.BitmapProperties1
+        {
+            PixelFormat = new Vortice.DCommon.PixelFormat(Format.B8G8R8A8_UNorm, Vortice.DCommon.AlphaMode.Premultiplied),
+            DpiX = 96f,
+            DpiY = 96f,
+            BitmapOptions = D2D.BitmapOptions.Target | D2D.BitmapOptions.CannotDraw,
+        };
+        using (var capSurf = _captureTex!.QueryInterface<IDXGISurface>())
+        using (var capBmp = _d2dContext!.CreateBitmapFromDxgiSurface(capSurf, capProps))
+            DrawOverlay(capBmp);   // composite the foreground into the preview too
+        _d3dContext!.CopyResource(_glassStaging!, _captureTex!);
+        _d3dContext!.CopyResource(_cropStaging!, _cropTex!);
+
+        int w = _width, h = _height;
+        var rgba = new byte[w * h * 4]; // top-down RGBA for PNG
+
+        var glassMap = _d3dContext!.Map(_glassStaging!, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
+        var cropMap = _d3dContext!.Map(_cropStaging!, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
+        try
+        {
+            unsafe
+            {
+                byte* gBase = (byte*)glassMap.DataPointer;
+                byte* cBase = (byte*)cropMap.DataPointer;
+                int gPitch = (int)glassMap.RowPitch;
+                int cPitch = (int)cropMap.RowPitch;
+                for (int y = 0; y < h; y++)
+                {
+                    byte* gRow = gBase + y * gPitch;   // BGRA, premultiplied
+                    byte* cRow = cBase + y * cPitch;   // BGRA, opaque desktop crop
+                    int o = y * w * 4;
+                    for (int x = 0; x < w; x++)
+                    {
+                        int i4 = x * 4;
+                        byte gA = gRow[i4 + 3];
+                        int inv = 255 - gA;
+                        // glass is premultiplied: out = glass + bg * (1 - glassA). Source is
+                        // BGRA; PNG wants RGBA, so swap B<->R on the way out.
+                        int b = Math.Min(255, gRow[i4 + 0] + (cRow[i4 + 0] * inv + 127) / 255);
+                        int g = Math.Min(255, gRow[i4 + 1] + (cRow[i4 + 1] * inv + 127) / 255);
+                        int r = Math.Min(255, gRow[i4 + 2] + (cRow[i4 + 2] * inv + 127) / 255);
+                        rgba[o + 0] = (byte)r;
+                        rgba[o + 1] = (byte)g;
+                        rgba[o + 2] = (byte)b;
+                        rgba[o + 3] = 255;
+                        o += 4;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            _d3dContext!.Unmap(_glassStaging!, 0);
+            _d3dContext!.Unmap(_cropStaging!, 0);
+        }
+
+        PngWriter.WriteRgba(path, rgba, w, h);
+        _dumpCount++;
+        Log($"composite PNG #{_dumpCount} written: {path} ({w}x{h}).");
+        return path;
+    }
+
+    /// <summary>Lazily creates the offscreen capture RT + two CPU-readable staging textures.</summary>
+    private void EnsureCaptureResources()
+    {
+        if (_captureTex is not null) return;
+
+        var rtDesc = new Texture2DDescription
+        {
+            Width = (uint)_width,
+            Height = (uint)_height,
+            MipLevels = 1,
+            ArraySize = 1,
+            Format = Format.B8G8R8A8_UNorm,
+            SampleDescription = new SampleDescription(1, 0),
+            Usage = ResourceUsage.Default,
+            BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource,
+            CPUAccessFlags = CpuAccessFlags.None,
+            MiscFlags = ResourceOptionFlags.None,
+        };
+        _captureTex = _d3dDevice!.CreateTexture2D(rtDesc);
+        _captureRtv = _d3dDevice!.CreateRenderTargetView(_captureTex);
+
+        var stagingDesc = rtDesc;
+        stagingDesc.Usage = ResourceUsage.Staging;
+        stagingDesc.BindFlags = BindFlags.None;
+        stagingDesc.CPUAccessFlags = CpuAccessFlags.Read;
+        _glassStaging = _d3dDevice!.CreateTexture2D(stagingDesc);
+        _cropStaging = _d3dDevice!.CreateTexture2D(stagingDesc);
+        Log("capture resources created (capture RT + 2 staging textures).");
     }
 
     private void Present()
@@ -564,9 +867,15 @@ internal sealed class GlassRenderer : IDisposable
     public void Dispose()
     {
         _backdrop?.Dispose();
+        _overlay?.Dispose();
+        _monitorCacheTex?.Dispose();
         _saturation?.Dispose();
         _blur?.Dispose();
         _sampler?.Dispose();
+        _glassStaging?.Dispose();
+        _cropStaging?.Dispose();
+        _captureRtv?.Dispose();
+        _captureTex?.Dispose();
         _paramsBuffer?.Dispose();
         _pixelShader?.Dispose();
         _vertexShader?.Dispose();
@@ -574,11 +883,13 @@ internal sealed class GlassRenderer : IDisposable
         _blurSrv?.Dispose();
         _cropTarget?.Dispose();
         _blurTarget?.Dispose();
+        _backbufferTarget?.Dispose();
         _cropTex?.Dispose();
         _blurTex?.Dispose();
         _d3dContext?.Dispose();
         _d2dContext?.Dispose();
         _d2dDevice?.Dispose();
+        _swapChain2?.Dispose();
         _swapChain?.Dispose();
         _dxgiFactory?.Dispose();
         _dxgiDevice?.Dispose();
