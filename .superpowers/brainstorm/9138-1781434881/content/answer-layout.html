@@ -1,0 +1,96 @@
+<h2>How should the AI answer appear?</h2>
+<p class="subtitle">You type in the glass pill and press Enter. Where does the streaming answer go? (The pill visual is locked — this is only about the answer surface.)</p>
+
+<style>
+  .stage {
+    background: linear-gradient(135deg,#2a2440,#1c2536 60%,#241c30);
+    border-radius: 14px; padding: 28px 22px; min-height: 230px;
+    display:flex; flex-direction:column; align-items:center; gap:14px;
+    position:relative; overflow:hidden;
+  }
+  .stage::after{content:"";position:absolute;inset:0;background:
+    radial-gradient(380px 160px at 30% 20%, rgba(120,90,220,.35), transparent),
+    radial-gradient(300px 160px at 80% 70%, rgba(40,140,180,.30), transparent);}
+  .pill {
+    position:relative; z-index:1;
+    width:84%; height:34px; border-radius:17px;
+    background:rgba(20,20,28,.55); backdrop-filter:blur(6px);
+    border:1px solid rgba(255,255,255,.18);
+    box-shadow:0 6px 18px rgba(0,0,0,.45), inset 0 1px 0 rgba(255,255,255,.25);
+    display:flex; align-items:center; padding:0 14px; gap:8px;
+    font-size:12px; color:#cfd0d6;
+  }
+  .pill .dot{width:3px;height:16px;border-radius:2px;
+    background:linear-gradient(#ff5e8a,#7a5cff,#3fb6ff);}
+  .panel {
+    position:relative; z-index:1;
+    width:84%;
+    background:rgba(18,18,26,.55); backdrop-filter:blur(6px);
+    border:1px solid rgba(255,255,255,.15);
+    box-shadow:0 10px 30px rgba(0,0,0,.5), inset 0 1px 0 rgba(255,255,255,.18);
+    padding:12px 14px; font-size:11px; color:#b9bac4; line-height:1.5; text-align:left;
+  }
+  .panel .ln{height:7px;border-radius:4px;background:rgba(255,255,255,.16);margin:6px 0;}
+  .panel .ln.s{width:60%;} .panel .ln.m{width:85%;}
+  .chip{display:inline-block;font-size:9px;padding:2px 7px;border-radius:8px;
+    background:rgba(120,160,255,.22);color:#cdd8ff;margin-right:5px;margin-top:6px;}
+  .gap{height:12px;}
+  .merged{border-radius:18px;}
+  .merged .toprow{border-bottom:1px solid rgba(255,255,255,.12);padding-bottom:10px;margin-bottom:8px;
+    display:flex;align-items:center;gap:8px;color:#cfd0d6;font-size:12px;}
+  .card-image{padding:0 !important;}
+</style>
+
+<div class="cards">
+  <div class="card" data-choice="a" onclick="toggleSelect(this)">
+    <div class="card-image">
+      <div class="stage">
+        <div class="pill merged" style="height:auto;flex-direction:column;align-items:stretch;padding:12px 14px;width:84%;">
+          <div class="toprow"><span class="dot"></span> what's the weather in tokyo</div>
+          <div class="ln m"></div><div class="ln"></div><div class="ln s"></div>
+          <div><span class="chip">1 weather.com</span><span class="chip">2 bbc</span></div>
+        </div>
+      </div>
+    </div>
+    <div class="card-body">
+      <h3>A · Bloom drawer (one surface)</h3>
+      <p>The pill grows downward into a single tall rounded glass panel — query on top, answer streams below. Most "Apple," matches the HANDOFF bloom spec. Most work.</p>
+    </div>
+  </div>
+
+  <div class="card" data-choice="b" onclick="toggleSelect(this)">
+    <div class="card-image">
+      <div class="stage">
+        <div class="pill"><span class="dot"></span> what's the weather in tokyo</div>
+        <div class="gap"></div>
+        <div class="panel">
+          <div class="ln m"></div><div class="ln"></div><div class="ln s"></div>
+          <div><span class="chip">1 weather.com</span><span class="chip">2 bbc</span></div>
+        </div>
+      </div>
+    </div>
+    <div class="card-body">
+      <h3>B · Detached card below</h3>
+      <p>Pill stays exactly as-is; a separate glass answer card fades in beneath it with a small gap. Two independent surfaces — simplest to build, no morph animation needed.</p>
+    </div>
+  </div>
+
+  <div class="card" data-choice="c" onclick="toggleSelect(this)">
+    <div class="card-image">
+      <div class="stage">
+        <div class="pill" style="border-radius:17px 17px 0 0;border-bottom:none;width:84%;">
+          <span class="dot"></span> what's the weather in tokyo</div>
+        <div class="panel" style="border-radius:0 0 17px 17px;border-top:none;margin-top:-1px;">
+          <div class="ln m"></div><div class="ln"></div><div class="ln s"></div>
+          <div><span class="chip">1 weather.com</span><span class="chip">2 bbc</span></div>
+        </div>
+      </div>
+    </div>
+    <div class="card-body">
+      <h3>C · Fused column (macOS Spotlight)</h3>
+      <p>Answer panel attaches flush to the pill's bottom edge as one continuous column, like real macOS Spotlight results. Medium effort; reuses the glass material for the panel.</p>
+    </div>
+  </div>
+</div>
+
+<p class="subtitle" style="margin-top:16px;">My recommendation: <b>B (detached card)</b> to get Ask-AI working fast, then upgrade to <b>A (bloom)</b> later — the HANDOFF already specs the bloom animation as a separate task. Click the one you want, or tell me in the terminal.</p>

@@ -18,8 +18,8 @@ internal static class Program
         {
             using var host = new CompositorHost();
             // Taller, narrower rounded glass pill with a 72px margin for its drop shadow.
-            // Auto-close after 60s (time to screenshot).
-            host.Run(pillWidth: 1040, pillHeight: 150, margin: 72, autoCloseMs: 60000);
+            // Persists until the user exits via the tray Quit item (no auto-close).
+            host.Run(pillWidth: 1040, pillHeight: 150, margin: 72);
             Console.WriteLine("[Spotlight] Completed without fatal error.");
         }
         catch (Exception ex)

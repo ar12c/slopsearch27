@@ -60,6 +60,7 @@ internal sealed class BackdropSource : IDisposable
     private bool _disposed;
 
     private bool _supported;
+    private bool _paused;
     private long _frameCount;
 
     public bool Supported => _supported;
@@ -135,6 +136,52 @@ internal sealed class BackdropSource : IDisposable
         _session.StartCapture();
         _supported = true;
         Log($"Capture session started (B8G8R8A8, {BufferCount} buffers, free-threaded + FrameArrived).");
+    }
+
+    /// <summary>
+    /// Pauses live capture while the overlay is hidden (battery). Disposes the capture session
+    /// so the engine stops producing frames; the frame pool, item, and WinRT device are kept so
+    /// <see cref="Resume"/> can re-create the session cheaply. The cached frame in the renderer
+    /// stays valid for the next summon. No-op if unsupported or already paused.
+    /// </summary>
+    public void Pause()
+    {
+        if (!_supported || _paused)
+            return;
+        try { _session?.Dispose(); } catch { /* ignore */ }
+        _session = null;
+        // Drop any stashed frame so we don't hand the renderer a stale buffer on resume.
+        lock (_gate)
+        {
+            _latest?.Dispose();
+            _latest = null;
+            _inFlight?.Dispose();
+            _inFlight = null;
+            _hasNew = false;
+        }
+        _paused = true;
+        Log("Capture paused (session released; overlay hidden).");
+    }
+
+    /// <summary>
+    /// Resumes live capture on re-summon by re-creating the capture session against the kept
+    /// frame pool/item and starting it. No-op if unsupported or not paused.
+    /// </summary>
+    public void Resume()
+    {
+        if (!_supported || !_paused)
+            return;
+        if (_framePool is null || _item is null)
+        {
+            Log("Resume skipped: frame pool/item unavailable.");
+            return;
+        }
+        _session = _framePool.CreateCaptureSession(_item);
+        try { _session.IsCursorCaptureEnabled = false; } catch { /* older build */ }
+        try { _session.IsBorderRequired = false; } catch { /* older build / no access */ }
+        _session.StartCapture();
+        _paused = false;
+        Log("Capture resumed (session re-created; overlay summoned).");
     }
 
     /// <summary>

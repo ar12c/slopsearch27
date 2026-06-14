@@ -864,6 +864,12 @@ internal sealed class GlassRenderer : IDisposable
 
     private static void Log(string m) => Console.WriteLine($"[GlassRenderer] {m}");
 
+    /// <summary>Pauses live desktop capture while the overlay is hidden (battery).</summary>
+    public void PauseCapture() => _backdrop?.Pause();
+
+    /// <summary>Resumes live desktop capture when the overlay is re-summoned.</summary>
+    public void ResumeCapture() => _backdrop?.Resume();
+
     public void Dispose()
     {
         _backdrop?.Dispose();

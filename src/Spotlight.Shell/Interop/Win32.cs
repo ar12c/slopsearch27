@@ -39,6 +39,18 @@ internal static class Win32
     public const uint WM_ENTERSIZEMOVE = 0x0231;
     public const uint WM_EXITSIZEMOVE = 0x0232;
 
+    // Keyboard + activation/focus (Esc-to-hide, focus-loss-to-hide).
+    public const uint WM_KEYDOWN = 0x0100;
+    public const uint WM_ACTIVATE = 0x0006;
+    public const uint WM_KILLFOCUS = 0x0008;
+    public const uint WM_COMMAND = 0x0111;
+    public const int WA_INACTIVE = 0;
+    public const int VK_ESCAPE = 0x1B;
+    public const uint VK_SPACE = 0x20;
+
+    // Base for application-defined window messages. Used for the tray icon callback.
+    public const uint WM_APP = 0x8000;
+
     // Mouse messages for self-driven (non-modal) window dragging.
     public const uint WM_MOUSEMOVE = 0x0200;
     public const uint WM_LBUTTONDOWN = 0x0201;
@@ -158,6 +170,71 @@ internal static class Win32
 
     [DllImport("user32.dll")]
     public static extern bool KillTimer(IntPtr hWnd, UIntPtr uIDEvent);
+
+    // ---- Foreground / keyboard focus (summon: bring up + take focus so typing works) ----
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr SetFocus(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern bool IsWindowVisible(IntPtr hWnd);
+
+    // ---- Tray icon (Shell_NotifyIcon) + context-menu (Quit) ----
+
+    public const uint NIM_ADD = 0x00000000;
+    public const uint NIM_DELETE = 0x00000002;
+    public const uint NIF_MESSAGE = 0x00000001;
+    public const uint NIF_ICON = 0x00000002;
+    public const uint NIF_TIP = 0x00000004;
+
+    // Tray callback notifications (sent in lParam of the WM_APP callback message).
+    public const uint WM_LBUTTONUP_TRAY = 0x0202;   // WM_LBUTTONUP
+    public const uint WM_RBUTTONUP_TRAY = 0x0205;   // WM_RBUTTONUP
+
+    public const uint MF_STRING = 0x00000000;
+    public const uint TPM_RIGHTBUTTON = 0x0002;
+    public const uint TPM_RETURNCMD = 0x0100;
+
+    public const int IDI_APPLICATION = 32512;
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct NOTIFYICONDATA
+    {
+        public uint cbSize;
+        public IntPtr hWnd;
+        public uint uID;
+        public uint uFlags;
+        public uint uCallbackMessage;
+        public IntPtr hIcon;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+        public string szTip;
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool Shell_NotifyIcon(uint dwMessage, ref NOTIFYICONDATA lpData);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr LoadIcon(IntPtr hInstance, IntPtr lpIconName);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr CreatePopupMenu();
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool AppendMenu(IntPtr hMenu, uint uFlags, UIntPtr uIDNewItem, string lpNewItem);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool DestroyMenu(IntPtr hMenu);
+
+    [DllImport("user32.dll")]
+    public static extern int TrackPopupMenu(
+        IntPtr hMenu, uint uFlags, int x, int y, int nReserved, IntPtr hWnd, IntPtr prcRect);
 
     // ---- Mouse capture + window move (custom drag, NO OS modal move loop) -------------
     // Returning HTCAPTION from WM_NCHITTEST would make Windows run its built-in modal move

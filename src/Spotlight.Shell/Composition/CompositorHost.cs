@@ -17,9 +17,20 @@ namespace Spotlight.Shell.Composition;
 internal sealed class CompositorHost : IDisposable
 {
     private const string ClassName = "SpotlightSpikeWindow";
-    private const int TimerAutoClose = 1;
     private const int TimerRender = 2;
     private const int HotkeyDump = 1;        // Ctrl+Alt+S -> dump composite preview BMP
+    private const int HotkeyToggle = 2;      // Alt+Space  -> summon/hide the overlay
+
+    // Tray icon + its context-menu command ids.
+    private const int TrayIconId = 1;
+    private const uint TrayCallbackMessage = Win32.WM_APP + 1; // tray -> our WndProc
+    private const uint MenuQuit = 1;
+    private const uint MenuSummon = 2;
+
+    // The hotkey the settings layer will eventually drive. For now this is the default
+    // (Alt+Space) parsed into modifiers+vk; later tasks replace the source string. Kept as a
+    // seam so the parse point is obvious.
+    private const string DefaultHotkey = "Alt+Space";
 
     private Win32.WndProc? _wndProcDelegate; // keep alive against GC
     private IntPtr _hwnd;
@@ -28,6 +39,11 @@ internal sealed class CompositorHost : IDisposable
     private Compositor? _compositor;
     private DesktopWindowTarget? _target;
     private GlassRenderer? _glassRenderer;
+
+    private bool _visible;                    // overlay summoned (shown) vs hidden
+    private bool _hotkeyRegistered;           // Alt+Space toggle registered OK?
+    private Win32.NOTIFYICONDATA _trayData;   // kept alive for the lifetime of the tray icon
+    private bool _trayAdded;
 
     private int _dumpIndex;
     private bool _vsyncPaced;   // true when the host loop paces on the frame-latency waitable
@@ -47,7 +63,7 @@ internal sealed class CompositorHost : IDisposable
 
     public IntPtr Hwnd => _hwnd;
 
-    public void Run(int pillWidth, int pillHeight, int margin, int autoCloseMs)
+    public void Run(int pillWidth, int pillHeight, int margin)
     {
         // The window is padded by `margin` on every side so the pill's outer drop shadow
         // has room to render (the pill itself stays pillWidth x pillHeight, centred).
@@ -67,13 +83,10 @@ internal sealed class CompositorHost : IDisposable
         CreateTarget();
         BuildVisualTree(pillWidth, pillHeight, margin);
 
-        // Auto-close timer (id 1) so the spike doesn't leave a window on screen.
-        Win32.SetTimer(_hwnd, (UIntPtr)TimerAutoClose, (uint)autoCloseMs, IntPtr.Zero);
-        // Rendering is driven by the vsync-paced loop in PumpMessages (or a fallback render
-        // timer started there if the frame-latency waitable object is unavailable). A short
-        // render timer is started only during a drag (WM_ENTERSIZEMOVE), see WndProc.
-
-        Win32.ShowWindow(_hwnd, Win32.SW_SHOW);
+        // No auto-close: the overlay persists indefinitely and exits only via the tray Quit
+        // item (PostQuitMessage). Rendering is driven by the vsync-paced loop in PumpMessages
+        // (or a fallback render timer started there). A short render timer runs only during a
+        // drag (WM_LBUTTONDOWN), see WndProc.
 
         // Make the overlay invisible to its own monitor capture so the WGC backdrop feed
         // doesn't pick up the glass and form a feedback loop.
@@ -84,13 +97,154 @@ internal sealed class CompositorHost : IDisposable
 
         // Because the overlay is excluded from ALL capture (incl. the OS snipping tools),
         // register a global hotkey to dump a pixel-accurate composite preview to a BMP.
+        // KEEP this: it is the screenshot tool used for visual hand-offs.
         if (Win32.RegisterHotKey(_hwnd, HotkeyDump, Win32.MOD_CONTROL | Win32.MOD_ALT | Win32.MOD_NOREPEAT, Win32.VK_S))
             Log("Global hotkey Ctrl+Alt+S registered -> dumps a composite preview BMP to the Desktop.");
         else
             Log($"RegisterHotKey(Ctrl+Alt+S) failed, GetLastError={Marshal.GetLastWin32Error()} (use the auto-dump instead).");
 
-        Log("Window shown. Pumping messages until auto-close...");
+        // Summon/hide hotkey (default Alt+Space). On failure (already taken) the tray menu can
+        // still summon; we log it and carry on.
+        (uint mods, uint vk) = ParseHotkey(DefaultHotkey);
+        _hotkeyRegistered = Win32.RegisterHotKey(_hwnd, HotkeyToggle, mods | Win32.MOD_NOREPEAT, vk);
+        if (_hotkeyRegistered)
+            Log($"Global hotkey {DefaultHotkey} registered -> summon/hide the overlay.");
+        else
+            Log($"RegisterHotKey({DefaultHotkey}) failed, GetLastError={Marshal.GetLastWin32Error()} " +
+                "(hotkey likely already taken; use the tray icon to summon).");
+
+        AddTrayIcon();
+
+        // Start summoned (shown + focused). Esc / focus-loss hides; the hotkey or tray toggles.
+        Summon();
+
+        Log("Window shown. Pumping messages (persists until tray Quit)...");
         PumpMessages();
+    }
+
+    /// <summary>
+    /// Parses a simple "Mod+Mod+Key" hotkey string into RegisterHotKey modifiers + virtual key.
+    /// Only the keys the default needs are recognised; this is the seam the settings layer will
+    /// extend. Unrecognised input falls back to Alt+Space.
+    /// </summary>
+    private static (uint mods, uint vk) ParseHotkey(string spec)
+    {
+        uint mods = 0;
+        uint vk = Win32.VK_SPACE;
+        foreach (string raw in spec.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            switch (raw.ToLowerInvariant())
+            {
+                case "alt": mods |= Win32.MOD_ALT; break;
+                case "ctrl": case "control": mods |= Win32.MOD_CONTROL; break;
+                case "shift": mods |= Win32.MOD_SHIFT; break;
+                case "space": vk = Win32.VK_SPACE; break;
+                default: /* leave vk as Space until the settings layer parses more keys */ break;
+            }
+        }
+        if (mods == 0) mods = Win32.MOD_ALT; // never register a modifier-less global hotkey
+        return (mods, vk);
+    }
+
+    /// <summary>Shows the overlay, brings it to the foreground, takes keyboard focus, and
+    /// resumes live capture. Instant: no animation (card-collapse is a later task).</summary>
+    private void Summon()
+    {
+        _glassRenderer?.ResumeCapture();
+        Win32.ShowWindow(_hwnd, Win32.SW_SHOW);
+        Win32.SetForegroundWindow(_hwnd);
+        Win32.SetFocus(_hwnd);
+        _visible = true;
+        Log("Overlay summoned (shown, foreground, focused; capture resumed).");
+    }
+
+    /// <summary>Hides the overlay (SW_HIDE — no close) and pauses live capture to save battery.
+    /// Card-collapse animation is a later task; for now this is an instant hide.</summary>
+    private void Hide()
+    {
+        if (!_visible)
+            return;
+        Win32.ShowWindow(_hwnd, Win32.SW_HIDE);
+        _glassRenderer?.PauseCapture();
+        _visible = false;
+        Log("Overlay hidden (SW_HIDE; capture paused).");
+    }
+
+    /// <summary>Hotkey/tray toggle: hide if visible, summon if hidden.</summary>
+    private void Toggle()
+    {
+        if (_visible) Hide();
+        else Summon();
+    }
+
+    /// <summary>
+    /// Adds a notification-area (tray) icon whose context menu has Summon + Quit. The tray icon
+    /// is the guaranteed way to summon the overlay and the only way to fully exit the app.
+    /// </summary>
+    private void AddTrayIcon()
+    {
+        var hInstance = Win32.GetModuleHandle(null);
+        _trayData = new Win32.NOTIFYICONDATA
+        {
+            cbSize = (uint)Marshal.SizeOf<Win32.NOTIFYICONDATA>(),
+            hWnd = _hwnd,
+            uID = TrayIconId,
+            uFlags = Win32.NIF_MESSAGE | Win32.NIF_ICON | Win32.NIF_TIP,
+            uCallbackMessage = TrayCallbackMessage,
+            hIcon = Win32.LoadIcon(IntPtr.Zero, (IntPtr)Win32.IDI_APPLICATION),
+            szTip = "Spotlight — Ask AI (Alt+Space)",
+        };
+        _trayAdded = Win32.Shell_NotifyIcon(Win32.NIM_ADD, ref _trayData);
+        Log(_trayAdded ? "Tray icon added (right-click: Summon / Quit)." : "Shell_NotifyIcon(NIM_ADD) failed.");
+    }
+
+    private void RemoveTrayIcon()
+    {
+        if (!_trayAdded)
+            return;
+        Win32.Shell_NotifyIcon(Win32.NIM_DELETE, ref _trayData);
+        _trayAdded = false;
+    }
+
+    /// <summary>Shows the tray context menu at the cursor and acts on the chosen command.</summary>
+    private void ShowTrayMenu()
+    {
+        IntPtr menu = Win32.CreatePopupMenu();
+        if (menu == IntPtr.Zero)
+            return;
+        try
+        {
+            Win32.AppendMenu(menu, Win32.MF_STRING, (UIntPtr)MenuSummon, "Summon");
+            Win32.AppendMenu(menu, Win32.MF_STRING, (UIntPtr)MenuQuit, "Quit");
+
+            // TrackPopupMenu requires the owner window to be foreground or the menu won't
+            // dismiss correctly on click-away.
+            Win32.SetForegroundWindow(_hwnd);
+            if (!Win32.GetCursorPos(out var pt))
+                return;
+            int cmd = Win32.TrackPopupMenu(
+                menu, Win32.TPM_RIGHTBUTTON | Win32.TPM_RETURNCMD, pt.X, pt.Y, 0, _hwnd, IntPtr.Zero);
+            HandleCommand((uint)cmd);
+        }
+        finally
+        {
+            Win32.DestroyMenu(menu);
+        }
+    }
+
+    /// <summary>Dispatches a menu command (from the tray menu or WM_COMMAND).</summary>
+    private void HandleCommand(uint id)
+    {
+        switch (id)
+        {
+            case MenuSummon:
+                Summon();
+                break;
+            case MenuQuit:
+                Log("Quit chosen; exiting.");
+                Win32.PostQuitMessage(0);
+                break;
+        }
     }
 
     private void EnsureDispatcherQueue()
@@ -241,21 +395,50 @@ internal sealed class CompositorHost : IDisposable
                     // Automatic preview dump disabled — press Ctrl+Alt+S to dump on demand.
                     return IntPtr.Zero;
                 }
-                // Auto-close (id 1): stop both timers and tear down.
-                Win32.KillTimer(hWnd, (UIntPtr)TimerRender);
-                Win32.KillTimer(hWnd, (UIntPtr)TimerAutoClose);
-                Log("Auto-close timer fired; posting WM_CLOSE.");
-                Win32.PostMessage(hWnd, Win32.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
                 return IntPtr.Zero;
+            case Win32.WM_KEYDOWN:
+                // Esc hides the overlay (does NOT exit; the app exits only via tray Quit).
+                if ((int)wParam == Win32.VK_ESCAPE)
+                {
+                    Hide();
+                    return IntPtr.Zero;
+                }
+                break;
+            case Win32.WM_ACTIVATE:
+                // Focus-loss hides the overlay. The low word of wParam is the activation state;
+                // WA_INACTIVE means another window took focus. Ignore while dragging (we hold
+                // capture, not focus changes) — a drag never deactivates us anyway.
+                if (((int)wParam & 0xFFFF) == Win32.WA_INACTIVE)
+                {
+                    Hide();
+                    return IntPtr.Zero;
+                }
+                break;
             case Win32.WM_HOTKEY:
                 if ((int)wParam == HotkeyDump)
                     DumpPreview();
+                else if ((int)wParam == HotkeyToggle)
+                    Toggle();
+                return IntPtr.Zero;
+            case TrayCallbackMessage:
+                // The tray icon's callback packs the originating mouse message in the low word
+                // of lParam. Right-click (or left-click) opens the context menu.
+                uint ev = (uint)((long)lParam & 0xFFFF);
+                if (ev == Win32.WM_RBUTTONUP_TRAY || ev == Win32.WM_LBUTTONUP_TRAY)
+                    ShowTrayMenu();
+                return IntPtr.Zero;
+            case Win32.WM_COMMAND:
+                HandleCommand((uint)((long)wParam & 0xFFFF));
                 return IntPtr.Zero;
             case Win32.WM_CLOSE:
-                Win32.UnregisterHotKey(hWnd, HotkeyDump);
-                Win32.DestroyWindow(hWnd);
+                // A close request just hides — real exit is the tray Quit (PostQuitMessage).
+                Hide();
                 return IntPtr.Zero;
             case Win32.WM_DESTROY:
+                RemoveTrayIcon();
+                Win32.UnregisterHotKey(hWnd, HotkeyDump);
+                if (_hotkeyRegistered)
+                    Win32.UnregisterHotKey(hWnd, HotkeyToggle);
                 Win32.PostQuitMessage(0);
                 return IntPtr.Zero;
         }
@@ -405,6 +588,7 @@ internal sealed class CompositorHost : IDisposable
 
     public void Dispose()
     {
+        RemoveTrayIcon();
         _glassRenderer?.Dispose();
         _glassRenderer = null;
         if (_hwnd != IntPtr.Zero)
