@@ -698,6 +698,8 @@ internal sealed class CompositorHost : IDisposable
 
     public void Dispose()
     {
+        // Cancel any in-flight stream so the CTS is cleaned up even if Hide() was never called.
+        _viewModel?.Cancel();
         RemoveTrayIcon();
         _glassRenderer?.Dispose();
         _glassRenderer = null;

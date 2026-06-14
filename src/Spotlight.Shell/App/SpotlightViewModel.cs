@@ -154,6 +154,9 @@ internal sealed class SpotlightViewModel
         CancellationToken ct = _cts.Token;
 
         // Background task: enqueue events only. No rows/state mutation here.
+        // NOTE: ct is NOT passed as the scheduling token — a pre-cancelled token would prevent
+        // the lambda from ever running (and its catch blocks would never execute). Cancellation
+        // still flows correctly because ct is captured and passed into StreamAsync below.
         _ = Task.Run(async () =>
         {
             try
@@ -175,7 +178,7 @@ internal sealed class SpotlightViewModel
                 // anyway so a background exception never tears down the process.
                 _events.Enqueue(new GenEvent(AiStreamEvent.ForError(ex.Message), generation));
             }
-        }, ct);
+        });
     }
 
     /// <summary>
@@ -186,7 +189,7 @@ internal sealed class SpotlightViewModel
     {
         while (_events.TryDequeue(out GenEvent? ev))
         {
-            if (ev is null || ev.Generation != _generation)
+            if (ev.Generation != _generation)
                 continue; // stale event from a cancelled/superseded stream — drop it.
             Apply(ev.Event);
         }
@@ -266,13 +269,20 @@ internal sealed class SpotlightViewModel
 
     private void CancelInternal()
     {
-        // Bump the generation so any events still draining are dropped.
+        // Bump FIRST so Drain immediately drops any events from this generation.
         _generation++;
-        if (_cts is not null)
+        // Detach the field before signalling so a concurrent Cancel() call on the old CTS
+        // (via the background task's ct.Register callbacks) never sees a half-disposed object.
+        // Disposal is deferred off the message thread: HttpClient may have registered callbacks
+        // via ct.Register that are still running when Cancel() returns, and disposing the CTS
+        // while those callbacks are in-flight throws ObjectDisposedException inside HttpClient.
+        // Deferring onto a ThreadPool thread gives the in-flight stream time to unwind first.
+        var old = _cts;
+        _cts = null;
+        if (old is not null)
         {
-            try { _cts.Cancel(); } catch (ObjectDisposedException) { }
-            _cts.Dispose();
-            _cts = null;
+            old.Cancel();
+            _ = Task.Run(() => { try { old.Dispose(); } catch { } });
         }
     }
 
