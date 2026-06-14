@@ -1,10 +1,13 @@
 using System.Numerics;
 using System.Runtime.InteropServices;
+using System.Collections.Concurrent;
+using System.Threading;
 using Windows.UI;
 using Windows.UI.Composition;
 using Windows.UI.Composition.Desktop;
 using WinRT;
 using Spotlight.Core.Ai;
+using Spotlight.Core.Settings;
 using Spotlight.Shell.App;
 using Spotlight.Shell.Input;
 using Spotlight.Shell.Interop;
@@ -59,6 +62,21 @@ internal sealed class CompositorHost : IDisposable
     // Reused buffer mapping App AnswerRow -> Render RenderRow each frame (no per-frame alloc
     // churn beyond the list itself; rebuilt only when there are rows).
     private readonly List<RenderRow> _renderRows = new();
+
+    // ===================== Task 8: in-app settings panel =====================
+    // The settings panel is a parallel mode to Ask-AI: while open, the card morphs into the settings
+    // panel and key/char input routes to _settingsPanel instead of _inputField. The view model is
+    // Idle throughout (its stream is cancelled on open), so the settings morph is driven independently
+    // of _viewModel.State by the _settingsOpen edge detector in UpdateBodyGeometry.
+    private readonly SettingsPanel _settingsPanel = new();
+    private bool _settingsOpen;
+    private bool _lastSettingsOpen; // previous-frame _settingsOpen, to detect open/close edges
+
+    // Background /v1/models fetch -> message-thread hand-off. The fetch task enqueues (token, ids);
+    // RenderTick dequeues on the message thread and applies only if the token is still current.
+    private readonly ConcurrentQueue<(int token, IReadOnlyList<string> ids)> _settingsFetchQueue = new();
+    private int _settingsFetchToken;
+    private CancellationTokenSource? _settingsFetchCts;
 
     private int _dumpIndex;
     private bool _vsyncPaced;   // true when the host loop paces on the frame-latency waitable
@@ -154,8 +172,9 @@ internal sealed class CompositorHost : IDisposable
         string? systemPrompt = SystemPromptProvider.Resolve();
         _viewModel = new SpotlightViewModel(new AiClient(), systemPrompt, SettingsService.Load)
         {
-            // Task 8 wires this to open the real settings panel; for now log the intent.
-            RequestOpenSettings = () => Log("RequestOpenSettings: would open settings panel (Task 8)."),
+            // Submit() invokes this (on the message thread) when the key is missing/invalid; open
+            // the settings panel so the user can fix it without leaving the overlay.
+            RequestOpenSettings = OpenSettings,
         };
     }
 
@@ -302,6 +321,12 @@ internal sealed class CompositorHost : IDisposable
         _curCornerR = LookCornerRadius; _curCardOpen = 0f; _curLookToAnswer = 0f;
         _curCardCenterY = 0f;
         _trackTargetHalfY = -1f;
+
+        // A fresh summon always starts in search mode: close settings and drop any pending model
+        // fetch so a stale result can't reopen/repopulate the panel on the next session.
+        _settingsOpen = false;
+        _lastSettingsOpen = false;
+        CancelSettingsFetch();
     }
 
     /// <summary>Hides the overlay (SW_HIDE — no close) and pauses live capture to save battery.
@@ -324,6 +349,113 @@ internal sealed class CompositorHost : IDisposable
     {
         if (_visible) Hide();
         else Summon();
+    }
+
+    // ===================== Task 8: settings open/close + model fetch =====================
+
+    // Fraction of the reserved card height the settings panel occupies. Enough for 3 fields + a
+    // short model list + the save/cancel hint. Tunable — the user calibrates via screenshots.
+    private const float SettingsPanelHeightFrac = 0.92f; // tunable
+
+    /// <summary>
+    /// Opens the settings panel: cancels any in-flight Ask-AI stream, loads current settings into the
+    /// panel, kicks off a background /v1/models fetch, and flips <see cref="_settingsOpen"/> so the
+    /// card morphs into the panel (driven by the settings edge detector in UpdateBodyGeometry).
+    /// Called on the message thread (from the gear click or the view model's RequestOpenSettings).
+    /// </summary>
+    private void OpenSettings()
+    {
+        if (_settingsOpen)
+            return;
+
+        // Stop any streaming answer; the panel takes over the card. The view model goes Idle, so the
+        // settings morph runs independently of _viewModel.State.
+        _viewModel.Cancel();
+
+        SettingsModel current = SettingsService.Load();
+        _settingsPanel.LoadFrom(current);
+        StartSettingsFetch(current);
+
+        _settingsOpen = true;
+        Log("Settings panel opened.");
+    }
+
+    /// <summary>
+    /// Closes the settings panel. When <paramref name="save"/> is true the panel is validated first:
+    /// on success it is persisted via <see cref="SettingsService.Save"/> and the panel closes; on
+    /// failure the panel's notice is set (by Validate) and it stays open so the user can fix it.
+    /// Esc passes save:false (discard) and never hides the window. Called on the message thread.
+    /// </summary>
+    private void CloseSettings(bool save)
+    {
+        if (!_settingsOpen)
+            return;
+
+        if (save)
+        {
+            SettingsModel baseline = SettingsService.Load();
+            IReadOnlyList<string> errors = _settingsPanel.Validate(baseline); // sets Notice on error
+            if (errors.Count > 0)
+            {
+                Log($"Settings not saved: {errors[0]}");
+                return; // keep the panel open; the notice shows why.
+            }
+
+            bool ok = SettingsService.Save(_settingsPanel.ToModel(baseline));
+            if (!ok)
+            {
+                _settingsPanel.SetNotice("Couldn't save settings — check the log.");
+                return; // keep open so the user sees the failure.
+            }
+            Log("Settings saved.");
+        }
+
+        CancelSettingsFetch();
+        _settingsOpen = false;
+    }
+
+    /// <summary>
+    /// Bumps the fetch token, captures it, and kicks off a background <c>ListModelsAsync</c> against
+    /// the just-loaded settings. The task only ENQUEUES its result — RenderTick applies it on the
+    /// message thread (the single mutator of panel state), respecting the threading contract.
+    /// </summary>
+    private void StartSettingsFetch(SettingsModel settings)
+    {
+        CancelSettingsFetch();
+        int token = ++_settingsFetchToken;
+        var cts = new CancellationTokenSource();
+        _settingsFetchCts = cts;
+        CancellationToken ct = cts.Token;
+
+        var endpoint = new AiEndpoint(settings.BaseUrl, settings.Model, settings.ApiKey ?? string.Empty);
+
+        _ = Task.Run(async () =>
+        {
+            // ListModelsAsync is no-throw (returns empty on any failure), but guard anyway so a
+            // background exception never tears down the process.
+            IReadOnlyList<string> ids;
+            try
+            {
+                ids = await new AiClient().ListModelsAsync(endpoint, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                ids = Array.Empty<string>();
+            }
+            _settingsFetchQueue.Enqueue((token, ids));
+        });
+    }
+
+    /// <summary>Cancels + disposes any pending model fetch (deferred dispose like the view model).</summary>
+    private void CancelSettingsFetch()
+    {
+        var old = _settingsFetchCts;
+        _settingsFetchCts = null;
+        if (old is not null)
+        {
+            old.Cancel();
+            _ = Task.Run(() => { try { old.Dispose(); } catch { } });
+        }
     }
 
     /// <summary>
@@ -502,6 +634,19 @@ internal sealed class CompositorHost : IDisposable
     {
         _viewModel.Drain();
 
+        // Apply any completed model fetch on the message thread (the single mutator of panel state).
+        // Only the latest fetch's result is honoured, and only while settings is still open.
+        while (_settingsFetchQueue.TryDequeue(out var fetched))
+        {
+            if (fetched.token == _settingsFetchToken && _settingsOpen)
+            {
+                string? notice = fetched.ids.Count == 0
+                    ? "Couldn't reach /v1/models — using saved model."
+                    : null;
+                _settingsPanel.SetModels(fetched.ids, notice);
+            }
+        }
+
         IReadOnlyList<AnswerRow> rows = _viewModel.Rows;
         _renderRows.Clear();
         for (int i = 0; i < rows.Count; i++)
@@ -517,7 +662,37 @@ internal sealed class CompositorHost : IDisposable
         // UpdateBodyGeometry for the phase machine.
         UpdateBodyGeometry();
 
+        // Hand the settings draw state to the renderer (built fresh each frame from the panel, with
+        // the API key masked to dots so the renderer never sees the plaintext key).
+        if (_glassRenderer is not null)
+        {
+            _glassRenderer.SettingsMode = _settingsOpen;
+            if (_settingsOpen)
+                _glassRenderer.SettingsViewState = BuildSettingsView();
+        }
+
         _glassRenderer?.RenderFrame(_inputField.Text, _inputField.CaretIndex, _renderRows);
+    }
+
+    /// <summary>
+    /// Builds a Render-side <see cref="ForegroundOverlay.SettingsView"/> snapshot from the App-layer
+    /// <see cref="_settingsPanel"/>. The API key is masked to dots HERE so the renderer/overlay never
+    /// receive the plaintext key (keeps the App→Render decoupling + the key off the render path).
+    /// </summary>
+    private ForegroundOverlay.SettingsView BuildSettingsView()
+    {
+        string apiKeyMasked = new string('•', _settingsPanel.ApiKeyField.Text.Length);
+        return new ForegroundOverlay.SettingsView(
+            _settingsPanel.BaseUrlField.Text,
+            _settingsPanel.BaseUrlField.CaretIndex,
+            _settingsPanel.Focused == SettingsPanel.Field.BaseUrl,
+            apiKeyMasked,
+            _settingsPanel.ApiKeyField.CaretIndex,
+            _settingsPanel.Focused == SettingsPanel.Field.ApiKey,
+            _settingsPanel.Models,
+            _settingsPanel.SelectedModel,
+            _settingsPanel.Focused == SettingsPanel.Field.Model,
+            _settingsPanel.Notice);
     }
 
     /// <summary>
@@ -561,7 +736,21 @@ internal sealed class CompositorHost : IDisposable
         SpotlightState state = _viewModel.State;
         float now = (float)_animClock.Elapsed.TotalSeconds;
 
-        if (state != _lastState)
+        // Settings open/close drives the SAME scale-up morph, but independently of _viewModel.State
+        // (which is Idle while settings is open). On an OPEN edge we snapshot + start Morph (it hands
+        // off to Tracking, which holds the fixed settings half-height); on a CLOSE edge we Collapse.
+        // The settings edge takes priority over view-model transitions while open.
+        if (_settingsOpen != _lastSettingsOpen)
+        {
+            SnapshotFrom();
+            _phaseStartSec = now;
+            _phase = _settingsOpen ? MorphPhase.Morph : MorphPhase.Collapse;
+            _trackTargetHalfY = -1f; // force the first Tracking frame to seed its height spring
+            _lastSettingsOpen = _settingsOpen;
+            // Keep _lastState in sync so a stale view-model edge doesn't fire on the next frame.
+            _lastState = state;
+        }
+        else if (!_settingsOpen && state != _lastState)
         {
             HandleStateTransition(_lastState, state, now);
             _lastState = state;
@@ -747,6 +936,12 @@ internal sealed class CompositorHost : IDisposable
     private float ComputeContentHalfHeight()
     {
         float fullHalfY = _cardHeight * 0.5f;
+
+        // Settings panel: a fixed half-height (3 fields + a short model list + the hint), regardless
+        // of the answer-row count. Capped at the reserved card region so it is never window-clipped.
+        if (_settingsOpen)
+            return MathF.Min(fullHalfY, fullHalfY * SettingsPanelHeightFrac);
+
         int rows = _renderRows.Count;
         if (rows <= 0)
             return fullHalfY * 0.35f; // a compact panel the instant streaming starts (pre-rows)
@@ -772,6 +967,30 @@ internal sealed class CompositorHost : IDisposable
                 // through (HTTRANSPARENT) to whatever is behind the overlay.
                 return (IntPtr)HitTest(lParam);
             case Win32.WM_LBUTTONDOWN:
+            {
+                // lParam packs the cursor position in CLIENT px (signed low/high words) — directly
+                // comparable to the target px the gear/card rects are expressed in.
+                long lpd = lParam.ToInt64();
+                int cx = (short)(lpd & 0xFFFF);
+                int cy = (short)((lpd >> 16) & 0xFFFF);
+
+                // Gear click → toggle settings (open if closed, close-without-saving if open). Never
+                // starts a drag.
+                if (_glassRenderer is not null && PointInRect(cx, cy, _glassRenderer.GearRectPx))
+                {
+                    if (_settingsOpen) CloseSettings(save: false);
+                    else               OpenSettings();
+                    return IntPtr.Zero;
+                }
+
+                // While settings is open, a click inside the panel focuses the field/model under the
+                // cursor (no drag). Clicks outside the panel fall through to the drag below.
+                if (_settingsOpen && _glassRenderer is not null
+                    && HandleSettingsClick(cx, cy))
+                {
+                    return IntPtr.Zero;
+                }
+
                 // Begin a self-driven drag. Anchor = cursor offset within the window (screen px).
                 // Capturing the mouse keeps move/up events flowing even if the cursor briefly
                 // outruns the window during a fast drag.
@@ -783,6 +1002,7 @@ internal sealed class CompositorHost : IDisposable
                     Win32.SetCapture(_hwnd);
                 }
                 return IntPtr.Zero;
+            }
             case Win32.WM_MOUSEMOVE:
                 // Reposition with SetWindowPos (no modal loop). The vsync-paced loop in
                 // PumpMessages keeps running, so the glass tracks the cursor and refracts live
@@ -817,17 +1037,36 @@ internal sealed class CompositorHost : IDisposable
                 }
                 return IntPtr.Zero;
             case Win32.WM_KEYDOWN:
+            {
+                int vk = (int)wParam;
+                bool ctrl = (Win32.GetKeyState(Win32.VK_CONTROL) & 0x8000) != 0;
+
+                // ---- Settings mode: route input to the panel (NOT the query field). ----------
+                if (_settingsOpen)
+                {
+                    if (vk == Win32.VK_ESCAPE)
+                    {
+                        CloseSettings(save: false); // discard; do NOT hide the window.
+                        return IntPtr.Zero;
+                    }
+                    if (vk == Win32.VK_RETURN)
+                    {
+                        CloseSettings(save: true);  // validate + persist (stays open on error).
+                        return IntPtr.Zero;
+                    }
+                    // Tab / Up / Down / Backspace / Delete / arrows / Ctrl+A,C,V → focused field.
+                    _settingsPanel.HandleKey(vk, ctrl);
+                    return IntPtr.Zero;
+                }
+
                 // Esc hides the overlay (does NOT exit; the app exits only via tray Quit).
-                if ((int)wParam == Win32.VK_ESCAPE)
+                if (vk == Win32.VK_ESCAPE)
                 {
                     Hide();
                     return IntPtr.Zero;
                 }
                 if (_visible)
                 {
-                    bool ctrl = (Win32.GetKeyState(Win32.VK_CONTROL) & 0x8000) != 0;
-                    int vk = (int)wParam;
-
                     if (ctrl)
                     {
                         // Ctrl+A / Ctrl+C / Ctrl+V — only when Ctrl is held.
@@ -854,6 +1093,7 @@ internal sealed class CompositorHost : IDisposable
                     }
                 }
                 break;
+            }
 
             case Win32.WM_CHAR:
             {
@@ -864,7 +1104,10 @@ internal sealed class CompositorHost : IDisposable
                 char ch = (char)(uint)wParam;
                 if (_visible && ch >= 0x20 && (ch < 0xD800 || ch > 0xDFFF))
                 {
-                    _inputField.InsertText(ch.ToString());
+                    if (_settingsOpen)
+                        _settingsPanel.InsertChar(ch);
+                    else
+                        _inputField.InsertText(ch.ToString());
                 }
                 return IntPtr.Zero;
             }
@@ -935,7 +1178,88 @@ internal sealed class CompositorHost : IDisposable
         int bottom = top + _pillHeight;
 
         bool onPill = x >= left && x < right && y >= top && y < bottom;
-        return onPill ? Win32.HTCLIENT : Win32.HTTRANSPARENT;
+        if (onPill)
+            return Win32.HTCLIENT;
+
+        // While settings is open, the card region (the panel) must also receive client mouse
+        // messages so field/model clicks land. Map the renderer's card rect (target px == client px)
+        // into screen px via the window origin.
+        if (_settingsOpen && _glassRenderer is not null)
+        {
+            (float cl, float ct, float cw, float chh) = _glassRenderer.CardRectPx;
+            if (cw > 1f && chh > 1f)
+            {
+                int cardLeft   = win.Left + (int)cl;
+                int cardTop    = win.Top + (int)ct;
+                int cardRight  = cardLeft + (int)cw;
+                int cardBottom = cardTop + (int)chh;
+                if (x >= cardLeft && x < cardRight && y >= cardTop && y < cardBottom)
+                    return Win32.HTCLIENT;
+            }
+        }
+
+        return Win32.HTTRANSPARENT;
+    }
+
+    /// <summary>True when client-px point (x,y) is inside the target-px rect.</summary>
+    private static bool PointInRect(int x, int y, Vortice.RawRectF r)
+        => x >= r.Left && x < r.Right && y >= r.Top && y < r.Bottom;
+
+    /// <summary>
+    /// Routes a click inside the open settings panel to the field/model under the cursor. Mirrors the
+    /// overlay's <c>DrawSettingsPanel</c> layout (same pill-height-derived constants) so the hit
+    /// regions line up with what's drawn. Returns true when the click landed in the panel (so the
+    /// caller suppresses the drag); false when it landed outside the card rect.
+    /// </summary>
+    private bool HandleSettingsClick(int x, int y)
+    {
+        if (_glassRenderer is null)
+            return false;
+
+        (float panelLeft, float panelTop, float panelWidth, float panelHeight) = _glassRenderer.CardRectPx;
+        if (panelWidth <= 1f || panelHeight <= 1f)
+            return false;
+        if (x < panelLeft || x >= panelLeft + panelWidth || y < panelTop || y >= panelTop + panelHeight)
+            return false; // outside the card — let the drag handler have it.
+
+        // Layout constants MUST match ForegroundOverlay.DrawSettingsPanel (keyed off the pill height).
+        float h = _pillHeight;
+        float padX     = h * 0.28f;
+        float top      = panelTop + h * 0.22f;
+        float labelH   = h * 0.20f;
+        float boxH     = h * 0.34f;
+        float fieldGap = h * 0.14f;
+        float rowH     = h * 0.26f;
+
+        float left  = panelLeft + padX;
+        float right = panelLeft + panelWidth - padX;
+
+        // Base URL box.
+        float by = top + labelH;
+        if (y >= by && y < by + boxH) { _settingsPanel.FocusField(SettingsPanel.Field.BaseUrl); return true; }
+        by += boxH + fieldGap;
+
+        // API Key box.
+        by += labelH;
+        if (y >= by && y < by + boxH) { _settingsPanel.FocusField(SettingsPanel.Field.ApiKey); return true; }
+        by += boxH + fieldGap;
+
+        // Model label + list. The list starts just below the Model label.
+        by += labelH;
+        if (y >= by && x >= left && x < right)
+        {
+            int idx = (int)((y - by) / rowH);
+            if (idx >= 0 && idx < _settingsPanel.Models.Count)
+            {
+                _settingsPanel.SelectModelAt(idx);
+                return true;
+            }
+        }
+
+        // Click landed in the panel chrome (label/gap/hint) — focus the model area but consume it so
+        // the panel doesn't start dragging out from under the user.
+        _settingsPanel.FocusField(SettingsPanel.Field.Model);
+        return true;
     }
 
     /// <summary>

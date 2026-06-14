@@ -61,6 +61,9 @@ internal static class Win32
     public const int VK_A       = 0x41;   // Ctrl+A  select-all
     public const int VK_C       = 0x43;   // Ctrl+C  copy
     public const int VK_V       = 0x56;   // Ctrl+V  paste
+    public const int VK_TAB     = 0x09;   // Tab — cycles the settings-panel focused field (Task 8)
+    public const int VK_UP      = 0x26;   // Up arrow — settings model-list selection (Task 8)
+    public const int VK_DOWN    = 0x28;   // Down arrow — settings model-list selection (Task 8)
 
     /// <summary>
     /// Returns the async key-state of <paramref name="vKey"/>. The high-order bit (0x8000)

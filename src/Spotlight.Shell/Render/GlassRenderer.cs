@@ -181,6 +181,34 @@ internal sealed class GlassRenderer : IDisposable
     // draw the spinner/label at all. Exposed for Task 5.
     public bool InLookingPhase { get; private set; }
 
+    // ---- Task 8: settings panel draw seam --------------------------------------
+    // The host sets these before each RenderFrame. When SettingsMode is true, DrawOverlay draws the
+    // settings panel into the card rect (skipping the answer rows + Looking content); otherwise it
+    // behaves exactly as before.
+    public bool SettingsMode { get; set; }
+    public ForegroundOverlay.SettingsView SettingsViewState { get; set; }
+
+    /// <summary>The gear button's rect in TARGET px (valid after a Draw). The host hit-tests
+    /// settings-toggle clicks against it. Default (all-zero) until the overlay has drawn.</summary>
+    public Vortice.RawRectF GearRectPx => _overlay?.GearRect ?? default;
+
+    /// <summary>
+    /// The current card rect in TARGET px (top-left origin), derived from the shader-basis card
+    /// center/half-extents. The host uses it to hit-test the settings model list. Width/height are
+    /// zero when the card is collapsed.
+    /// </summary>
+    public (float left, float top, float width, float height) CardRectPx
+    {
+        get
+        {
+            float halfW = _width * 0.5f;
+            float halfH = _height * 0.5f;
+            float left = (_cCard.X + halfW) - _bCard.X;
+            float top  = (_cCard.Y + halfH) - _bCard.Y;
+            return (left, top, _bCard.X * 2f, _bCard.Y * 2f);
+        }
+    }
+
     // Pill placement in TARGET (top-left origin) pixels, derived from the window-centre-origin
     // geometry passed to SetBodyGeometry. The foreground overlay (query text + caret + mic, and
     // the answer rows) is drawn relative to these so it tracks the pill after the window grew.
@@ -759,6 +787,31 @@ internal sealed class GlassRenderer : IDisposable
         int pillW = (int)MathF.Round(_pillWidthPx > 0 ? _pillWidthPx : _width);
         int pillH = (int)MathF.Round(_pillHeightPx > 0 ? _pillHeightPx : _height);
         _overlay.Draw(_d2dContext!, pillW, pillH, _queryText, _caretIndex, _pillLeftPx, _pillTopPx);
+
+        if (SettingsMode)
+        {
+            // Settings mode: draw the panel into the (morphed) card rect and SKIP the answer rows
+            // and the Looking content. The card rect is derived from the shader-basis card geometry.
+            float halfW = _width * 0.5f;
+            float halfH = _height * 0.5f;
+            float panelLeft = (_cCard.X + halfW) - _bCard.X;
+            float panelTop  = (_cCard.Y + halfH) - _bCard.Y;
+            float panelWidth  = _bCard.X * 2f;
+            float panelHeight = _bCard.Y * 2f;
+
+            // Only draw the panel content once the card has actually opened to a usable size (avoids
+            // cramped text during the first morph frames). The card body itself is drawn by the shader.
+            if (panelWidth > pillW * 0.5f && panelHeight > pillH * 0.5f)
+            {
+                _overlay.DrawSettingsPanel(_d2dContext!, pillH, SettingsViewState,
+                    panelLeft, panelTop, panelWidth, panelHeight);
+            }
+
+            _d2dContext!.EndDraw();
+            _d2dContext!.Target = null;
+            return;
+        }
+
         _overlay.DrawAnswerRows(_d2dContext!, pillW, pillH, _answerRows, _pillLeftPx, _rowsTopPx);
 
         // Task 5 — "Looking into it…" spinner + label, centered on the card, crossfading out.

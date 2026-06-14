@@ -37,11 +37,53 @@ internal sealed class ForegroundOverlay : IDisposable
     // Segoe Fluent Icons / Segoe MDL2 microphone glyph.
     private const string MicGlyph = "";
 
+    // Segoe Fluent Icons / Segoe MDL2 settings (gear) glyph, drawn left of the mic (Task 8).
+    private const string GearGlyph = "";
+
     // ---- Device-independent (DirectWrite) -------------------------------------
     private IDWriteFactory? _dwriteFactory;
     private IDWriteTextFormat? _textFormat;     // placeholder body text
     private IDWriteTextFormat? _micFormat;      // microphone icon glyph
     private bool _micFontAvailable;
+
+    // ---- Task 8: settings panel (gear glyph + editable fields + model list) ----
+    // The gear shares the icon font + availability probe with the mic. Section labels, field text,
+    // model rows, and the save/cancel hint use dedicated formats so their sizes scale independently.
+    private IDWriteTextFormat? _gearFormat;       // gear icon glyph (icon font; falls back with the mic)
+    private IDWriteTextFormat? _settingsLabelFormat; // small section labels ("Base URL", "API Key", "Model")
+    private IDWriteTextFormat? _settingsFieldFormat; // editable field + model-row body text
+    private IDWriteTextFormat? _settingsHintFormat;  // "Press Enter to save · Esc to cancel" hint
+    // Gear rect in TARGET px, valid after Draw — the host hit-tests clicks against it.
+    private Vortice.RawRectF _gearRect;
+
+    /// <summary>The gear button's bounding rect in TARGET px. Valid only after <see cref="Draw"/>
+    /// has run for the current frame; the host uses it to hit-test settings-toggle clicks.</summary>
+    public Vortice.RawRectF GearRect => _gearRect;
+
+    /// <summary>
+    /// A plain-fields snapshot of the settings-panel state the overlay draws from (Task 8). Built by
+    /// the host from the App-layer <c>SettingsPanel</c> each frame so the Render layer keeps no upward
+    /// dependency on App (same decoupling rule as <see cref="RenderRow"/>). Nested so callers refer to
+    /// it as <c>ForegroundOverlay.SettingsView</c>.
+    ///
+    /// <para><b>The API key never reaches the overlay in plaintext:</b> the host passes
+    /// <paramref name="ApiKeyMasked"/> already masked as dots (e.g. <c>new string('•', length)</c>).</para>
+    /// </summary>
+    /// <param name="BaseUrlText">Current Base URL field text.</param>
+    /// <param name="BaseUrlCaret">Caret index within the Base URL text.</param>
+    /// <param name="BaseUrlFocused">True when the Base URL field is focused (draws the caret).</param>
+    /// <param name="ApiKeyMasked">API key already masked to dots — the overlay never sees the real key.</param>
+    /// <param name="ApiKeyCaret">Caret index within the (masked) API key text.</param>
+    /// <param name="ApiKeyFocused">True when the API key field is focused (draws the caret).</param>
+    /// <param name="Models">Model ids to list; empty shows the notice instead.</param>
+    /// <param name="SelectedModel">Index of the highlighted model row.</param>
+    /// <param name="ModelFocused">True when the model list is focused (highlights more strongly).</param>
+    /// <param name="Notice">Transient inline message (fetch failure / save error); null = hidden.</param>
+    public readonly record struct SettingsView(
+        string BaseUrlText, int BaseUrlCaret, bool BaseUrlFocused,
+        string ApiKeyMasked, int ApiKeyCaret, bool ApiKeyFocused,
+        IReadOnlyList<string> Models, int SelectedModel, bool ModelFocused,
+        string? Notice);
 
     // ---- Device-dependent (Direct2D) ------------------------------------------
     private D2D.ID2D1SolidColorBrush? _textBrush;
@@ -70,6 +112,15 @@ internal sealed class ForegroundOverlay : IDisposable
     private D2D.ID2D1SolidColorBrush? _spinnerTrackBrush; // faint full-ring track
     private D2D.ID2D1SolidColorBrush? _spinnerArcBrush;   // bright leading arc
     private D2D.ID2D1SolidColorBrush? _lookingLabelBrush; // label text
+
+    // ---- Task 8: settings panel brushes -------------------------------------
+    // All legible over the dark glass. Tunable colours; opacities chosen for hierarchy.
+    private D2D.ID2D1SolidColorBrush? _settingsLabelBrush;  // section labels (dim grey)
+    private D2D.ID2D1SolidColorBrush? _settingsTextBrush;   // field + row body (near-white)
+    private D2D.ID2D1SolidColorBrush? _settingsBoxBrush;    // field-box fill (faint white)
+    private D2D.ID2D1SolidColorBrush? _settingsBoxFocusBrush; // focused field-box fill (brighter)
+    private D2D.ID2D1SolidColorBrush? _settingsSelBrush;    // selected model-row highlight fill
+    private D2D.ID2D1SolidColorBrush? _settingsHintBrush;   // save/cancel hint + notice (dim)
 
     private bool _initialized;
 
@@ -170,6 +221,14 @@ internal sealed class ForegroundOverlay : IDisposable
         _spinnerArcBrush    = ctx.CreateSolidColorBrush(new Color4(1.0f, 1.0f, 1.0f, 1.0f));
         _lookingLabelBrush  = ctx.CreateSolidColorBrush(new Color4(1.0f, 1.0f, 1.0f, 0.86f));
 
+        // Task 8 — settings panel brushes (all tunable; chosen to read over the dark glass).
+        _settingsLabelBrush     = ctx.CreateSolidColorBrush(new Color4(0.70f, 0.72f, 0.78f, 0.85f)); // dim label
+        _settingsTextBrush      = ctx.CreateSolidColorBrush(new Color4(0.95f, 0.95f, 0.97f, 1.00f)); // body text
+        _settingsBoxBrush       = ctx.CreateSolidColorBrush(new Color4(1.00f, 1.00f, 1.00f, 0.07f)); // field box
+        _settingsBoxFocusBrush  = ctx.CreateSolidColorBrush(new Color4(1.00f, 1.00f, 1.00f, 0.14f)); // focused box
+        _settingsSelBrush       = ctx.CreateSolidColorBrush(new Color4(0.35f, 0.55f, 1.00f, 0.30f)); // selected row
+        _settingsHintBrush      = ctx.CreateSolidColorBrush(new Color4(0.66f, 0.68f, 0.74f, 0.80f)); // hint / notice
+
         _initialized = true;
     }
 
@@ -247,6 +306,44 @@ internal sealed class ForegroundOverlay : IDisposable
         _lookingFormat.TextAlignment = TextAlignment.Leading;
         _lookingFormat.ParagraphAlignment = ParagraphAlignment.Center;
         _lookingFormat.WordWrapping = WordWrapping.NoWrap;
+
+        // Task 8 — settings panel formats. The gear shares the icon family/availability probe with
+        // the mic (computed just above). Sizes scale off the pill height like the rest of the overlay.
+        _gearFormat?.Dispose();
+        float gearSize = height * 0.30f; // slightly smaller than the mic (tunable)
+        _gearFormat = _dwriteFactory!.CreateTextFormat(
+            iconFamily,
+            FontWeight.Normal,
+            FontStyle.Normal,
+            FontStretch.Normal,
+            gearSize);
+        _gearFormat.TextAlignment = TextAlignment.Center;
+        _gearFormat.ParagraphAlignment = ParagraphAlignment.Center;
+
+        _settingsLabelFormat?.Dispose();
+        _settingsFieldFormat?.Dispose();
+        _settingsHintFormat?.Dispose();
+
+        float labelSize = height * 0.135f; // small section labels (tunable)
+        _settingsLabelFormat = _dwriteFactory!.CreateTextFormat(
+            "Segoe UI", FontWeight.SemiBold, FontStyle.Normal, FontStretch.Normal, labelSize);
+        _settingsLabelFormat.TextAlignment = TextAlignment.Leading;
+        _settingsLabelFormat.ParagraphAlignment = ParagraphAlignment.Center;
+        _settingsLabelFormat.WordWrapping = WordWrapping.NoWrap;
+
+        float fieldSize = height * 0.165f; // editable field + model rows (tunable)
+        _settingsFieldFormat = _dwriteFactory!.CreateTextFormat(
+            "Segoe UI", FontWeight.Normal, FontStyle.Normal, FontStretch.Normal, fieldSize);
+        _settingsFieldFormat.TextAlignment = TextAlignment.Leading;
+        _settingsFieldFormat.ParagraphAlignment = ParagraphAlignment.Center;
+        _settingsFieldFormat.WordWrapping = WordWrapping.NoWrap;
+
+        float hintSize = height * 0.12f; // save/cancel hint + notice (tunable)
+        _settingsHintFormat = _dwriteFactory!.CreateTextFormat(
+            "Segoe UI", FontWeight.Normal, FontStyle.Normal, FontStretch.Normal, hintSize);
+        _settingsHintFormat.TextAlignment = TextAlignment.Leading;
+        _settingsHintFormat.ParagraphAlignment = ParagraphAlignment.Center;
+        _settingsHintFormat.WordWrapping = WordWrapping.NoWrap;
 
         _builtForHeight = height;
     }
@@ -394,6 +491,20 @@ internal sealed class ForegroundOverlay : IDisposable
         {
             DrawMicGeometry(ctx, micLeft, micRightEdge, pillTop, h, micSize);
         }
+
+        // ---- Gear (settings) — left of the mic -------------------------------
+        // Same icon font + availability as the mic. If the icon font is missing we still reserve
+        // the rect (so the click target exists) and draw a simple "≡"-less placeholder dot is
+        // avoided — instead we draw the glyph anyway (DirectWrite substitutes a box) so the user
+        // sees something tappable. The rect is recorded for the host's hit-test regardless.
+        float gearSize = h * 0.30f;            // matches the gear format size (tunable)
+        float gearGap  = h * 0.10f;            // gap between gear and mic (tunable)
+        float gearRightEdge = micLeft - gearGap;
+        float gearLeft = gearRightEdge - gearSize;
+        var gearRect = new Vortice.RawRectF(gearLeft, pillTop, gearRightEdge, pillTop + h);
+        _gearRect = gearRect;
+        if (_micFontAvailable)
+            ctx.DrawText(GearGlyph, _gearFormat!, gearRect, _textBrush!);
     }
 
     /// <summary>
@@ -740,6 +851,166 @@ internal sealed class ForegroundOverlay : IDisposable
     }
 
     /// <summary>
+    /// Draws the settings panel content (Task 8) inside the morphed card rect: three section labels
+    /// (Base URL, API Key, Model) each over a rounded field box with its text and — in the focused
+    /// field — a caret, then the model list (highlighting the selection, or the notice when empty),
+    /// and a "Press Enter to save · Esc to cancel" hint at the foot.
+    ///
+    /// <para>Coordinate basis: <paramref name="panelLeft"/>/<paramref name="panelTop"/> and the
+    /// width/height are TARGET px (the card rect the host derives from the shader geometry). All
+    /// internal sizes scale off <paramref name="pillHeight"/> so the panel matches the overlay.</para>
+    ///
+    /// <para>The API key arrives already masked as dots in <see cref="SettingsView.ApiKeyMasked"/> —
+    /// the overlay never receives the plaintext key.</para>
+    /// </summary>
+    public void DrawSettingsPanel(D2D.ID2D1DeviceContext ctx, int pillHeight, SettingsView view,
+                                  float panelLeft, float panelTop, float panelWidth, float panelHeight)
+    {
+        if (!_initialized) return;
+        EnsureFormats(pillHeight);
+        if (_settingsFieldFormat is null) return;
+
+        float h = pillHeight;
+
+        // ---- Layout constants (all tunable; scale off the pill height) ---------------------
+        float padX     = h * 0.28f;  // left/right inner padding
+        float top      = panelTop + h * 0.22f; // first label baseline area
+        float labelH   = h * 0.20f;  // section label band height
+        float boxH     = h * 0.34f;  // editable field box height
+        float fieldGap = h * 0.14f;  // gap below a field box before the next label
+        float rowH     = h * 0.26f;  // model list row height
+        float boxRadius = h * 0.10f; // field/box corner radius
+
+        float left  = panelLeft + padX;
+        float right = panelLeft + panelWidth - padX;
+        float textPadX = h * 0.10f;  // text inset inside a box
+
+        // ---- Base URL field ---------------------------------------------------------------
+        float y = top;
+        DrawFieldLabel(ctx, "Base URL", left, y, labelH);
+        y += labelH;
+        DrawFieldBox(ctx, view.BaseUrlText, view.BaseUrlCaret, view.BaseUrlFocused,
+                     left, right, y, boxH, boxRadius, textPadX);
+        y += boxH + fieldGap;
+
+        // ---- API Key field (text is already masked to dots by the host) --------------------
+        DrawFieldLabel(ctx, "API Key", left, y, labelH);
+        y += labelH;
+        DrawFieldBox(ctx, view.ApiKeyMasked, view.ApiKeyCaret, view.ApiKeyFocused,
+                     left, right, y, boxH, boxRadius, textPadX);
+        y += boxH + fieldGap;
+
+        // ---- Model label + list -----------------------------------------------------------
+        DrawFieldLabel(ctx, "Model", left, y, labelH);
+        y += labelH;
+
+        // Reserve room for the hint at the foot; the list fills the gap between here and it.
+        float hintH    = h * 0.22f;
+        float hintTop  = panelTop + panelHeight - hintH - h * 0.10f;
+        float listBottom = hintTop - h * 0.06f;
+
+        if (view.Models.Count == 0)
+        {
+            // No models fetched yet — show the notice (or a neutral hint) in place of the list.
+            string msg = view.Notice ?? "No models available.";
+            var noticeRect = new Vortice.RawRectF(left, y, right, y + rowH);
+            ctx.DrawText(msg, _settingsHintFormat!, noticeRect, _settingsHintBrush!);
+        }
+        else
+        {
+            float ry = y;
+            for (int i = 0; i < view.Models.Count && ry + rowH <= listBottom; i++)
+            {
+                bool selected = i == view.SelectedModel;
+                if (selected)
+                {
+                    var selRect = new D2D.RoundedRectangle(
+                        new Vortice.RawRectF(left, ry, right, ry + rowH), boxRadius, boxRadius);
+                    // Brighten the selection a touch more when the list itself is focused.
+                    float prev = _settingsSelBrush!.Opacity;
+                    _settingsSelBrush.Opacity = view.ModelFocused ? prev : prev * 0.6f;
+                    ctx.FillRoundedRectangle(selRect, _settingsSelBrush);
+                    _settingsSelBrush.Opacity = prev;
+                }
+                var rowRect = new Vortice.RawRectF(left + textPadX, ry, right - textPadX, ry + rowH);
+                ctx.DrawText(view.Models[i], _settingsFieldFormat!, rowRect, _settingsTextBrush!);
+                ry += rowH;
+            }
+
+            // If a notice is also present (e.g. fetch fell back to the saved model), surface it
+            // under the list when there's room.
+            if (view.Notice is { Length: > 0 } && ry + rowH <= listBottom)
+            {
+                var noticeRect = new Vortice.RawRectF(left, ry, right, ry + rowH);
+                ctx.DrawText(view.Notice, _settingsHintFormat!, noticeRect, _settingsHintBrush!);
+            }
+        }
+
+        // ---- Save / cancel hint at the foot -----------------------------------------------
+        var hintRect = new Vortice.RawRectF(left, hintTop, right, hintTop + hintH);
+        ctx.DrawText("Press Enter to save · Esc to cancel", _settingsHintFormat!, hintRect, _settingsHintBrush!);
+    }
+
+    /// <summary>Draws a small section label at the given top-left band.</summary>
+    private void DrawFieldLabel(D2D.ID2D1DeviceContext ctx, string text, float left, float top, float labelH)
+    {
+        var rect = new Vortice.RawRectF(left, top, left + 1000f, top + labelH);
+        ctx.DrawText(text, _settingsLabelFormat!, rect, _settingsLabelBrush!);
+    }
+
+    /// <summary>
+    /// Draws one editable field box: a rounded fill (brighter when focused), the text, and a simple
+    /// caret bar at the caret index when focused. The caret X is measured via a throw-away text
+    /// layout of the prefix (same technique as the query caret in <see cref="Draw"/>).
+    /// </summary>
+    private void DrawFieldBox(D2D.ID2D1DeviceContext ctx, string text, int caretIndex, bool focused,
+                              float left, float right, float top, float boxH, float radius, float textPadX)
+    {
+        var boxRect = new Vortice.RawRectF(left, top, right, top + boxH);
+        var rounded = new D2D.RoundedRectangle(boxRect, radius, radius);
+        ctx.FillRoundedRectangle(rounded, focused ? _settingsBoxFocusBrush! : _settingsBoxBrush!);
+
+        float textLeft = left + textPadX;
+        float textRight = right - textPadX;
+        var textRect = new Vortice.RawRectF(textLeft, top, textRight, top + boxH);
+        if (text.Length > 0)
+            ctx.DrawText(text, _settingsFieldFormat!, textRect, _settingsTextBrush!);
+
+        if (!focused) return;
+
+        // Caret X: measure the prefix up to caretIndex via a throw-away layout.
+        float caretX = textLeft;
+        if (_dwriteFactory is not null && _settingsFieldFormat is not null)
+        {
+            float layoutW = MathF.Max(1f, textRight - textLeft);
+            int ci = Math.Clamp(caretIndex, 0, text.Length);
+            using IDWriteTextLayout layout = _dwriteFactory.CreateTextLayout(
+                text, _settingsFieldFormat, layoutW, boxH);
+            layout.HitTestTextPosition((uint)ci, false, out float cx, out float _cy, out _);
+            caretX = textLeft + cx;
+        }
+
+        // Simple bright caret bar (reuse the prismatic gradient brush so the caret matches the query
+        // caret's look). Falls back to the text brush if the gradient brush isn't available.
+        float caretH = boxH * 0.60f;
+        float caretTop = top + (boxH - caretH) * 0.5f;
+        float caretW = 3f; // tunable
+        var caretRect = new D2D.RoundedRectangle(
+            new Vortice.RawRectF(caretX - caretW * 0.5f, caretTop, caretX + caretW * 0.5f, caretTop + caretH),
+            caretW * 0.5f, caretW * 0.5f);
+        if (_caretBrush is not null)
+        {
+            _caretBrush.StartPoint = new Vector2(caretX, caretTop);
+            _caretBrush.EndPoint = new Vector2(caretX, caretTop + caretH);
+            ctx.FillRoundedRectangle(caretRect, _caretBrush);
+        }
+        else
+        {
+            ctx.FillRoundedRectangle(caretRect, _settingsTextBrush!);
+        }
+    }
+
+    /// <summary>
     /// Geometry fallback for the microphone when no Segoe icon font is installed: a
     /// rounded-rect capsule body, an arc cradle, a short stem, and a base line — all in the
     /// light-grey text colour. Drawn with the device context's stroke primitives.
@@ -799,6 +1070,16 @@ internal sealed class ForegroundOverlay : IDisposable
 
     public void Dispose()
     {
+        _settingsHintBrush?.Dispose();
+        _settingsSelBrush?.Dispose();
+        _settingsBoxFocusBrush?.Dispose();
+        _settingsBoxBrush?.Dispose();
+        _settingsTextBrush?.Dispose();
+        _settingsLabelBrush?.Dispose();
+        _settingsHintFormat?.Dispose();
+        _settingsFieldFormat?.Dispose();
+        _settingsLabelFormat?.Dispose();
+        _gearFormat?.Dispose();
         _lookingLabelBrush?.Dispose();
         _spinnerArcBrush?.Dispose();
         _spinnerTrackBrush?.Dispose();
