@@ -64,7 +64,19 @@ cbuffer Params : register(b0)
     float  IOR;            // refractive index of the glass (~1.5)               row6 .w
 
     float  TopShade;       // black->transparent top gradient strength (top edge) row7 .x
-    float3 _pad0;          //                                                     row7 .yzw
+    float  rPill;          // pill corner radius (px)                             row7 .y
+    float  rCard;          // card corner radius (px)                             row7 .z
+    float  nCorner;        // superellipse exponent for BOTH blobs (~5)           row7 .w
+
+    float2 cPill;          // pill center, px (origin = render-target center)     row8 .xy
+    float2 bPill;          // pill half-extents (px)                              row8 .zw
+
+    float2 cCard;          // card center, px (origin = render-target center)     row9 .xy
+    float2 bCard;          // card half-extents (px)                              row9 .zw
+
+    float  kBlend;         // smooth-union blend radius (px); animated in Task 6  row10 .x
+    float  cardOpen;       // 0..1 card-content gate (host: 1 when shown, 0 idle) row10 .y
+    float2 _pad0;          //                                                     row10 .zw
 };
 
 Texture2D Backdrop : register(t0);
@@ -95,14 +107,32 @@ float sdSquircle(float2 p, float2 halfSize, float r, float n)
     return min(max(q.x, q.y), 0.0) + lpnorm(max(q, 0.0), n) - r;
 }
 
+// Polynomial smooth-min: blends two SDFs into a single body with a concave fillet of
+// width ~k where they meet. The bridge between the pill and the card (with its
+// surface-tension necking) emerges from this directly — no offscreen pass.
+float smin(float a, float b, float k)
+{
+    float h = saturate(0.5 + 0.5 * (b - a) / k);
+    return lerp(b, a, h) - k * h * (1.0 - h);
+}
+
+// Signed distance to the MERGED glass body: the smooth-union of the pill squircle and the
+// card squircle. All material (coverage, normal, refraction, tint, shading) is derived from
+// this so the liquid-glass look flows continuously across pill + bridge + card.
+float sdBody(float2 p)
+{
+    float sdPill = sdSquircle(p - cPill, bPill, rPill, nCorner);
+    float sdCard = sdSquircle(p - cCard, bCard, rCard, nCorner);
+    return smin(sdPill, sdCard, max(kBlend, 1e-3));
+}
+
 float4 PS(VSOut i) : SV_Target
 {
     float2 px     = i.uv * PillSize;
     float2 center = PillSize * 0.5;
-    float2 p      = px - center;
-    float2 halfSz = center;
+    float2 p      = px - center;            // px, origin = render-target center (matches cPill/cCard)
 
-    float sd = sdSquircle(p, halfSz, CornerRadius, CornerN);
+    float sd = sdBody(p);                   // merged pill + card (smooth-union)
 
     // Anti-aliased coverage mask. fwidth() gives a screen-space 1px feather, so the curved
     // capsule ends stay smooth at any DPI/scale instead of stair-stepping.
@@ -110,24 +140,24 @@ float4 PS(VSOut i) : SV_Target
     float alphaMask = saturate(0.5 - sd / aaw);
     if (alphaMask <= 0.0) return float4(0,0,0,0);
 
-    // Outward surface normal from the SDF gradient.
-    float dxp = sdSquircle(p + float2(1,0), halfSz, CornerRadius, CornerN)
-              - sdSquircle(p - float2(1,0), halfSz, CornerRadius, CornerN);
-    float dyp = sdSquircle(p + float2(0,1), halfSz, CornerRadius, CornerN)
-              - sdSquircle(p - float2(0,1), halfSz, CornerRadius, CornerN);
+    // Outward surface normal from the MERGED SDF gradient (so refraction/shading bend
+    // continuously across the pill, the necked bridge, and the card).
+    float dxp = sdBody(p + float2(1,0)) - sdBody(p - float2(1,0));
+    float dyp = sdBody(p + float2(0,1)) - sdBody(p - float2(0,1));
     float2 n  = normalize(float2(dxp, dyp) + 1e-5);   // points outward
 
     // ---- Rounded-glass height field + Snell refraction ----------------------
-    // Model the pill as a thick slab of REAL glass whose top surface is a flat plateau that
+    // Model the body as a thick slab of REAL glass whose top surface is a flat plateau that
     // ROUNDS OVER to the rim with a TRUE CIRCULAR FILLET of radius R (not a chamfer/bevel).
     // At each pixel we reconstruct that rounded surface's 3D normal and bend the view ray
     // through it with Snell's law (air -> glass, index IOR), then sample the backdrop along
     // the refracted ray. Air->glass refraction is bounded by the critical angle, so the bend
     // SATURATES toward the rim (a realistic hard lens 'wrap') instead of spiking to infinity
     // — no clamp, no mirror fold. R == half the short side gives a fully rounded cross-section
-    // (a glass capsule/rod); a smaller R keeps a flat top with rounded edges.
+    // (a glass capsule/rod); a smaller R keeps a flat top with rounded edges. R is keyed to the
+    // PILL's short half-extent so the pill's existing refraction is unchanged.
     float depth = -sd;                                      // px inside the glass (>=0)
-    float R     = min(EdgeRadius, min(halfSz.x, halfSz.y)); // fillet radius, clamped to fit
+    float R     = min(EdgeRadius, min(bPill.x, bPill.y));   // fillet radius, clamped to fit the pill
     float s     = saturate(depth / R);                      // 0 at rim -> 1 where the flat top begins
     float sinP  = 1.0 - s;                                  // circular fillet: sin(normal tilt from vertical)
     float cosP  = sqrt(saturate(1.0 - sinP * sinP));        // vertical component of the surface normal

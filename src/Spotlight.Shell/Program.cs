@@ -18,8 +18,12 @@ internal static class Program
         {
             using var host = new CompositorHost();
             // Taller, narrower rounded glass pill with a 72px margin for its drop shadow.
-            // Persists until the user exits via the tray Quit item (no auto-close).
-            host.Run(pillWidth: 1040, pillHeight: 150, margin: 72);
+            // The window also reserves room BELOW the pill for the Ask-AI answer card (gap +
+            // cardHeight), which the merged-body shader fuses to the pill when an answer is
+            // shown (Task 5). The pill stays top-centre and unmoved whether or not the card is
+            // visible. Persists until the user exits via the tray Quit item (no auto-close).
+            host.Run(pillWidth: 1040, pillHeight: 150, margin: 72,
+                     cardGap: 26, cardHeight: 540);
             Console.WriteLine("[Spotlight] Completed without fatal error.");
         }
         catch (Exception ex)

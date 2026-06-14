@@ -67,6 +67,14 @@ internal sealed class CompositorHost : IDisposable
     private int _pillHeight;
     private int _margin;
 
+    // Ask-AI answer-card geometry (physical px). The card sits BELOW the pill with a small
+    // gap and is fused to it by the merged-body shader when an answer is shown (Task 5). The
+    // window reserves room for a fully-open card so the card region is never clipped.
+    private int _cardGap;
+    private int _cardHeight;
+    private int _winWidth;
+    private int _winHeight;
+
     // Self-driven drag state. We move the window via SetWindowPos instead of handing off to
     // Windows' modal move loop, so the vsync-paced render loop keeps running and the live
     // refraction tracks the cursor at the full refresh rate while dragging. Anchor = the
@@ -89,16 +97,24 @@ internal sealed class CompositorHost : IDisposable
         };
     }
 
-    public void Run(int pillWidth, int pillHeight, int margin)
+    public void Run(int pillWidth, int pillHeight, int margin, int cardGap, int cardHeight)
     {
-        // The window is padded by `margin` on every side so the pill's outer drop shadow
-        // has room to render (the pill itself stays pillWidth x pillHeight, centred).
+        // The window is padded by `margin` on every side so the pill's outer drop shadow has
+        // room to render, AND reserves room below the pill for the fully-open answer card
+        // (gap + cardHeight). The pill stays pillWidth x pillHeight and top-centred: it is
+        // inset by `margin` from the top and horizontally centred, so it occupies the SAME
+        // on-screen position whether or not the card is shown. The window simply extends
+        // further DOWN to contain the card region.
         int winW = pillWidth + margin * 2;
-        int winH = pillHeight + margin * 2;
+        int winH = margin + pillHeight + cardGap + cardHeight + margin;
 
         _pillWidth = pillWidth;
         _pillHeight = pillHeight;
         _margin = margin;
+        _cardGap = cardGap;
+        _cardHeight = cardHeight;
+        _winWidth = winW;
+        _winHeight = winH;
 
         EnsureDispatcherQueue();
         CreateWindow(winW, winH, margin);
@@ -107,7 +123,7 @@ internal sealed class CompositorHost : IDisposable
         Log("Created system Windows.UI.Composition.Compositor OK.");
 
         CreateTarget();
-        BuildVisualTree(pillWidth, pillHeight, margin);
+        BuildVisualTree(winW, winH, margin);
 
         // No auto-close: the overlay persists indefinitely and exits only via the tray Quit
         // item (PostQuitMessage). Rendering is driven by the vsync-paced loop in PumpMessages
@@ -367,9 +383,11 @@ internal sealed class CompositorHost : IDisposable
         var glass = _compositor.CreateSpriteVisual();
         glass.Size = new Vector2(width, height);
 
-        // Render the glass pill with Direct2D and bridge its swapchain into Composition.
-        // The pill is centred in the padded window, so the capture crop is offset by `margin`.
-        _glassRenderer = new GlassRenderer(width, height, _hwnd, margin, margin);
+        // Render the glass into a swapchain that covers the WHOLE window (pill + card region)
+        // and bridge it into Composition. The WGC backdrop crop now covers the whole window
+        // too (offset 0,0), so the card lenses real desktop content rather than black — hence
+        // the crop offset is zero (it was `margin` when the window was pill-sized).
+        _glassRenderer = new GlassRenderer(width, height, _hwnd, 0, 0);
         _glassRenderer.Initialize(_compositor);
         glass.Brush = _compositor.CreateSurfaceBrush(_glassRenderer.Surface);
 
@@ -398,7 +416,46 @@ internal sealed class CompositorHost : IDisposable
             _renderRows.Add(new RenderRow(r.Text, r.IsError, r.IsCitation));
         }
 
+        // Feed the merged-body geometry to the shader. Coordinates are render-target pixels
+        // with the ORIGIN AT THE WINDOW CENTRE (the basis the shader uses: p = uv*size - size/2).
+        // The pill stays top-centred and unmoved; the card sits below it with a gap. The card is
+        // shown (fused to the pill) only when there is answer content — Streaming/Answered/Error
+        // or any rows — otherwise it is collapsed offscreen so ONLY the pill renders (Task 5 is a
+        // hard on/off gate; Task 6 animates the split).
+        UpdateBodyGeometry();
+
         _glassRenderer?.RenderFrame(_inputField.Text, _inputField.CaretIndex, _renderRows);
+    }
+
+    /// <summary>
+    /// Computes the pill + card centres/half-extents (window-centre-origin px) and the show/hide
+    /// gate from the view-model state, then hands them to the renderer's merged-body shader.
+    /// </summary>
+    private void UpdateBodyGeometry()
+    {
+        if (_glassRenderer is null)
+            return;
+
+        float halfW = _winWidth * 0.5f;
+        float halfH = _winHeight * 0.5f;
+
+        // Pill: top-centred, inset by `margin` from the window top. Centre in top-left px is
+        // (winW/2, margin + pillHeight/2); shift to window-centre origin by subtracting (halfW,halfH).
+        var pillCenter = new Vector2(0f, (_margin + _pillHeight * 0.5f) - halfH);
+        var pillHalf   = new Vector2(_pillWidth * 0.5f, _pillHeight * 0.5f);
+
+        // Card: directly below the pill with `_cardGap` of clear space, same width as the pill.
+        float cardTopY = _margin + _pillHeight + _cardGap;             // top-left px
+        var cardCenter = new Vector2(0f, (cardTopY + _cardHeight * 0.5f) - halfH);
+        var cardHalf   = new Vector2(_pillWidth * 0.5f, _cardHeight * 0.5f);
+
+        SpotlightState state = _viewModel.State;
+        bool cardShown = _renderRows.Count > 0
+                         || state == SpotlightState.Streaming
+                         || state == SpotlightState.Answered
+                         || state == SpotlightState.Error;
+
+        _glassRenderer.SetBodyGeometry(pillCenter, pillHalf, cardCenter, cardHalf, cardShown);
     }
 
     private IntPtr WndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)

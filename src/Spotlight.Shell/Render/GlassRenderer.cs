@@ -135,6 +135,77 @@ internal sealed class GlassRenderer : IDisposable
 
     public float TopShade = 1.0f;         // black->transparent top gradient: solid black at the top, clear by 80% of the height
 
+    // ---- Merged-body geometry (Task 5: smin of two superellipse SDFs) ---------
+    // The shader evaluates sdBody = smin(pill squircle, card squircle) in render-target pixel
+    // space with the origin at the RT center (matches the existing px = uv*PillSize basis).
+    // The host sets the pill/card centers + half-extents each frame via SetBodyGeometry; these
+    // tunables fix the card's shape and the blend so they can be adjusted later. Animation of
+    // kBlend / the split is Task 6 — this task is a hard on/off gate.
+    public float CornerExponent = 5.0f;   // superellipse exponent for BOTH blobs (~5 = Apple squircle)
+    public float CardCornerRadius = 46f;  // card corner radius (px) — softer, larger than the pill rim
+    public float KBlendOpen = 64f;         // smooth-union blend radius (px) when the card is shown: fused but visibly necked
+    public float KBlendClosed = 1f;        // blend radius when idle (effectively no union; only the pill shows)
+
+    // Per-frame body state, set by the host before each RenderFrame via SetBodyGeometry.
+    // Defaults: pill centered (legacy behaviour), card collapsed offscreen, gate off.
+    private Vector2 _cPill;
+    private Vector2 _bPill;
+    private Vector2 _cCard = new(0f, 100000f); // far offscreen until the host places it
+    private Vector2 _bCard = Vector2.Zero;     // zero-size = absent
+    private float _kBlend = 1f;
+    private float _cardOpen = 0f;
+
+    // Pill placement in TARGET (top-left origin) pixels, derived from the window-centre-origin
+    // geometry passed to SetBodyGeometry. The foreground overlay (query text + caret + mic, and
+    // the answer rows) is drawn relative to these so it tracks the pill after the window grew.
+    private float _pillLeftPx;
+    private float _pillTopPx;
+    private float _pillWidthPx;
+    private float _pillHeightPx;
+    private float _rowsTopPx;   // y (target px) where the first answer row is drawn (inside the card)
+
+    /// <summary>
+    /// Sets the merged-body geometry for the next frame, in render-target pixels with the
+    /// ORIGIN AT THE RT CENTER (the same basis the shader uses: p = uv*PillSize - PillSize/2).
+    /// When <paramref name="cardShown"/> is false the card is collapsed offscreen with zero
+    /// size and the gate is off, so only the pill renders (and looks unchanged from today).
+    /// No animation — Task 6 animates kBlend / the split.
+    /// </summary>
+    public void SetBodyGeometry(Vector2 pillCenter, Vector2 pillHalf,
+                                Vector2 cardCenter, Vector2 cardHalf, bool cardShown)
+    {
+        _cPill = pillCenter;
+        _bPill = pillHalf;
+
+        // Cache the pill rect in TARGET (top-left origin) px for the foreground overlay. The
+        // shader basis is window-centre origin, so add half the render-target size back.
+        float halfW = _width * 0.5f;
+        float halfH = _height * 0.5f;
+        _pillWidthPx = pillHalf.X * 2f;
+        _pillHeightPx = pillHalf.Y * 2f;
+        _pillLeftPx = (pillCenter.X + halfW) - pillHalf.X;
+        _pillTopPx = (pillCenter.Y + halfH) - pillHalf.Y;
+        // Answer rows begin just inside the card's top (when shown); otherwise just below the
+        // pill (harmless — rows only draw when there are rows, which implies the card is shown).
+        float cardTopPx = (cardCenter.Y + halfH) - cardHalf.Y;
+        _rowsTopPx = cardTopPx + _pillHeightPx * 0.18f;
+
+        if (cardShown)
+        {
+            _cCard = cardCenter;
+            _bCard = cardHalf;
+            _kBlend = KBlendOpen;
+            _cardOpen = 1f;
+        }
+        else
+        {
+            _cCard = new Vector2(0f, 100000f); // far below: smin contribution is negligible
+            _bCard = Vector2.Zero;
+            _kBlend = KBlendClosed;
+            _cardOpen = 0f;
+        }
+    }
+
     /// <summary>
     /// Mirrors the HLSL <c>cbuffer Params</c> exactly (16-byte register packing). Each
     /// comment marks a float4 (16-byte) boundary so the layout stays verifiable by eye.
@@ -165,7 +236,16 @@ internal sealed class GlassRenderer : IDisposable
         public float FresnelPower;    // row 6: .z
         public float IOR;            // row 6: .w
         public float TopShade;        // row 7: .x
-        public Vector3 _pad0;         // row 7: .yzw
+        public float rPill;           // row 7: .y  (pill corner radius, px)
+        public float rCard;           // row 7: .z  (card corner radius, px)
+        public float nCorner;         // row 7: .w  (superellipse exponent, both blobs)
+        public Vector2 cPill;         // row 8: .xy (pill center, px; origin = RT center)
+        public Vector2 bPill;         // row 8: .zw (pill half-extents, px)
+        public Vector2 cCard;         // row 9: .xy (card center, px; origin = RT center)
+        public Vector2 bCard;         // row 9: .zw (card half-extents, px)
+        public float kBlend;          // row 10: .x (smooth-union blend radius, px)
+        public float cardOpen;        // row 10: .y (0..1 card-content gate)
+        public Vector2 _pad0;         // row 10: .zw
     }
 
     public ICompositionSurface Surface { get; private set; } = null!;
@@ -578,8 +658,13 @@ internal sealed class GlassRenderer : IDisposable
 
         _d2dContext!.Target = target;
         _d2dContext!.BeginDraw();
-        _overlay.Draw(_d2dContext!, _width, _height, _queryText, _caretIndex);
-        _overlay.DrawAnswerRows(_d2dContext!, _width, _height, _answerRows);
+        // The overlay is drawn relative to the pill's top-left (the window is now larger than
+        // the pill: pill at top-centre, card region below). Pass the pill rect + the answer-row
+        // start (inside the card) so query text, caret, mic, and rows all track the pill.
+        int pillW = (int)MathF.Round(_pillWidthPx > 0 ? _pillWidthPx : _width);
+        int pillH = (int)MathF.Round(_pillHeightPx > 0 ? _pillHeightPx : _height);
+        _overlay.Draw(_d2dContext!, pillW, pillH, _queryText, _caretIndex, _pillLeftPx, _pillTopPx);
+        _overlay.DrawAnswerRows(_d2dContext!, pillW, pillH, _answerRows, _pillLeftPx, _rowsTopPx);
         _d2dContext!.EndDraw();
         _d2dContext!.Target = null;
     }
@@ -644,6 +729,18 @@ internal sealed class GlassRenderer : IDisposable
             FresnelPower = FresnelPower,
             IOR = IOR,
             TopShade = TopShade,
+            // ---- Merged-body geometry (Task 5) ----
+            // rPill keeps the pill a full capsule (corner radius = its short half-extent), so
+            // the pill looks unchanged from the single-SDF era. rCard/nCorner shape the card.
+            rPill = MathF.Min(CornerRadiusMax, MathF.Min(_bPill.X, _bPill.Y)),
+            rCard = CardCornerRadius,
+            nCorner = CornerExponent,
+            cPill = _cPill,
+            bPill = _bPill,
+            cCard = _cCard,
+            bCard = _bCard,
+            kBlend = _kBlend,
+            cardOpen = _cardOpen,
         };
 
         var mapped = _d3dContext!.Map(_paramsBuffer!, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);

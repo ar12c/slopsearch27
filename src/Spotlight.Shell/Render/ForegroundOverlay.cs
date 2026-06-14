@@ -211,8 +211,11 @@ internal sealed class ForegroundOverlay : IDisposable
     /// <param name="caretIndex">
     /// Insertion-point index within <paramref name="queryText"/> (0 … Length inclusive).
     /// </param>
+    /// <param name="pillLeft">Pill left edge in target px (the overlay is drawn relative to this).</param>
+    /// <param name="pillTop">Pill top edge in target px.</param>
     public void Draw(D2D.ID2D1DeviceContext ctx, int width, int height,
-                     string queryText = "", int caretIndex = 0)
+                     string queryText = "", int caretIndex = 0,
+                     float pillLeft = 0f, float pillTop = 0f)
     {
         if (!_initialized) return;
         EnsureFormats(height);
@@ -223,9 +226,11 @@ internal sealed class ForegroundOverlay : IDisposable
         bool hasText = queryText.Length > 0;
 
         // ---- Text layout constants -------------------------------------------
-        // Left edge ~ h*0.52 (~78px); right leaves room for the mic.
-        float textLeft = h * 0.52f;
-        float textRight = w - h * 0.5f - h * 0.34f;
+        // Left edge ~ h*0.52 (~78px); right leaves room for the mic. All offsets are relative
+        // to the pill's top-left (pillLeft/pillTop) so the overlay sits on the pill no matter
+        // where the pill is within the (now larger) window.
+        float textLeft = pillLeft + h * 0.52f;
+        float textRight = pillLeft + w - h * 0.5f - h * 0.34f;
 
         // ---- Compute caret X via DirectWrite layout --------------------------
         // When the buffer has text, build a throw-away IDWriteTextLayout for the
@@ -260,20 +265,20 @@ internal sealed class ForegroundOverlay : IDisposable
         else
         {
             // Placeholder mode: fixed position just left of the placeholder text.
-            caretCx = h * 0.40f;
+            caretCx = pillLeft + h * 0.40f;
         }
 
         // ---- Caret geometry --------------------------------------------------
         float caretH = h * 0.42f;
         float caretW = 4f;
-        float caretTop    = (h - caretH) * 0.5f;
+        float caretTop    = pillTop + (h - caretH) * 0.5f;
         float caretBottom = caretTop + caretH;
         float caretLeft   = caretCx - caretW * 0.5f;
         float caretRight  = caretCx + caretW * 0.5f;
         float caretRadius = caretW * 0.5f;
 
         // ---- Draw text or placeholder ----------------------------------------
-        var textRect = new Vortice.RawRectF(textLeft, 0f, textRight, h);
+        var textRect = new Vortice.RawRectF(textLeft, pillTop, textRight, pillTop + h);
         if (hasText)
         {
             ctx.DrawText(queryText, _textFormat!, textRect, _textBrush!);
@@ -307,9 +312,9 @@ internal sealed class ForegroundOverlay : IDisposable
 
         // ---- Microphone (right side) -----------------------------------------
         float micSize     = h * 0.34f;
-        float micRightEdge = w - h * 0.5f;
+        float micRightEdge = pillLeft + w - h * 0.5f;
         float micLeft     = micRightEdge - micSize;
-        var micRect = new Vortice.RawRectF(micLeft, 0f, micRightEdge, h);
+        var micRect = new Vortice.RawRectF(micLeft, pillTop, micRightEdge, pillTop + h);
 
         if (_micFontAvailable)
         {
@@ -317,7 +322,7 @@ internal sealed class ForegroundOverlay : IDisposable
         }
         else
         {
-            DrawMicGeometry(ctx, micLeft, micRightEdge, h, micSize);
+            DrawMicGeometry(ctx, micLeft, micRightEdge, pillTop, h, micSize);
         }
     }
 
@@ -332,17 +337,18 @@ internal sealed class ForegroundOverlay : IDisposable
     /// <param name="pillHeight">Pill height in physical px (the rows begin below this).</param>
     /// <param name="rows">Answer rows, top-to-bottom.</param>
     public void DrawAnswerRows(D2D.ID2D1DeviceContext ctx, int pillWidth, int pillHeight,
-                               IReadOnlyList<RenderRow> rows)
+                               IReadOnlyList<RenderRow> rows,
+                               float pillLeft, float rowsTop)
     {
         if (!_initialized || _answerFormat is null || rows.Count == 0)
             return;
         EnsureFormats(pillHeight);
 
         float h = pillHeight;
-        float left = h * 0.52f;                 // match the query text's left inset
-        float right = pillWidth - h * 0.30f;
-        float rowH = h * 0.26f;                  // line height per row
-        float y = pillHeight + h * 0.10f;        // first row sits just under the pill
+        float left = pillLeft + h * 0.52f;          // match the query text's left inset
+        float right = pillLeft + pillWidth - h * 0.30f;
+        float rowH = h * 0.26f;                      // line height per row
+        float y = rowsTop;                           // first row sits inside the card region
 
         foreach (RenderRow row in rows)
         {
@@ -370,11 +376,11 @@ internal sealed class ForegroundOverlay : IDisposable
     /// rounded-rect capsule body, an arc cradle, a short stem, and a base line — all in the
     /// light-grey text colour. Drawn with the device context's stroke primitives.
     /// </summary>
-    private void DrawMicGeometry(D2D.ID2D1DeviceContext ctx, float left, float right, float h, float micSize)
+    private void DrawMicGeometry(D2D.ID2D1DeviceContext ctx, float left, float right, float pillTop, float h, float micSize)
     {
         var brush = _micGeomBrush!;
         float cx = (left + right) * 0.5f;
-        float cy = h * 0.5f;
+        float cy = pillTop + h * 0.5f;
 
         float bodyW = micSize * 0.42f;
         float bodyH = micSize * 0.62f;
