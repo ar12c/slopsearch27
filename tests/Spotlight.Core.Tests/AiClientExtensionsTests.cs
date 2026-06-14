@@ -172,14 +172,32 @@ public class AiClientExtensionsTests
     }
 
     [Fact]
-    public async Task ListModelsAsync_JsonMissingDataField_ReturnsEmptyList()
+    public async Task ListModelsAsync_CancelledToken_Throws()
     {
-        // Valid JSON but no "data" array — should gracefully return empty.
-        var handler = new RecordingHandler(HttpStatusCode.OK, """{"object":"list"}""");
+        // Handler that observes cancellation to ensure the token is actually honoured.
+        var handler = new ThrowingHandler();
         var client  = new AiClient(new HttpClient(handler));
 
-        var ids = await client.ListModelsAsync(BaseEndpoint, CancellationToken.None);
+        using var cts = new CancellationTokenSource();
+        cts.Cancel(); // pre-cancelled
 
-        Assert.Empty(ids);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => client.ListModelsAsync(BaseEndpoint, cts.Token));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handler that throws OperationCanceledException when the token is cancelled.
+// ---------------------------------------------------------------------------
+file sealed class ThrowingHandler : HttpMessageHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(
+        HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        {
+            Content = new StringContent("{}", System.Text.Encoding.UTF8, "application/json"),
+        });
     }
 }

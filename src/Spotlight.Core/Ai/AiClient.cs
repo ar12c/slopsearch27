@@ -112,11 +112,15 @@ public sealed class AiClient : IAiClient
             foreach (var item in data.EnumerateArray())
             {
                 if (item.TryGetProperty("id", out var idProp))
-                    ids.Add(idProp.GetString() ?? string.Empty);
+                {
+                    var id = idProp.GetString();
+                    if (!string.IsNullOrEmpty(id))
+                        ids.Add(id);
+                }
             }
             return ids;
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             return Array.Empty<string>();
         }
