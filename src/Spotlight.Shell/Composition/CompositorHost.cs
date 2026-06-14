@@ -4,6 +4,8 @@ using Windows.UI;
 using Windows.UI.Composition;
 using Windows.UI.Composition.Desktop;
 using WinRT;
+using Spotlight.Core.Ai;
+using Spotlight.Shell.App;
 using Spotlight.Shell.Input;
 using Spotlight.Shell.Interop;
 using Spotlight.Shell.Render;
@@ -49,6 +51,14 @@ internal sealed class CompositorHost : IDisposable
     // Editable text buffer — owns the query text + caret state while the overlay is shown.
     private readonly TextInputField _inputField = new();
 
+    // Ask-AI orchestration: routes Enter, streams on a background task, exposes rows+state.
+    // All mutation happens on this (message) thread via Submit/Cancel/Drain — see the
+    // SpotlightViewModel threading contract.
+    private readonly SpotlightViewModel _viewModel;
+    // Reused buffer mapping App AnswerRow -> Render RenderRow each frame (no per-frame alloc
+    // churn beyond the list itself; rebuilt only when there are rows).
+    private readonly List<RenderRow> _renderRows = new();
+
     private int _dumpIndex;
     private bool _vsyncPaced;   // true when the host loop paces on the frame-latency waitable
 
@@ -66,6 +76,18 @@ internal sealed class CompositorHost : IDisposable
     private int _dragAnchorY;
 
     public IntPtr Hwnd => _hwnd;
+
+    public CompositorHost()
+    {
+        // Build the Ask-AI view model. SystemPromptProvider loads the bundled prompt; the
+        // SettingsSource reads %AppData% / OPENAI_API_KEY (Task 8 replaces it with DPAPI).
+        string? systemPrompt = SystemPromptProvider.Resolve();
+        _viewModel = new SpotlightViewModel(new AiClient(), systemPrompt, SettingsSource.Load)
+        {
+            // Task 8 wires this to open the real settings panel; for now log the intent.
+            RequestOpenSettings = () => Log("RequestOpenSettings: would open settings panel (Task 8)."),
+        };
+    }
 
     public void Run(int pillWidth, int pillHeight, int margin)
     {
@@ -180,6 +202,9 @@ internal sealed class CompositorHost : IDisposable
             return;
         Win32.ShowWindow(_hwnd, Win32.SW_HIDE);
         _glassRenderer?.PauseCapture();
+        // Cancel any in-flight Ask-AI stream (message thread) so a dismissed query stops
+        // streaming and its CTS is disposed.
+        _viewModel.Cancel();
         _visible = false;
         Log("Overlay hidden (SW_HIDE; capture paused).");
     }
@@ -356,6 +381,26 @@ internal sealed class CompositorHost : IDisposable
         Log("Visual tree built: glass-pill brush attached to DesktopWindowTarget root.");
     }
 
+    /// <summary>
+    /// Drains queued stream events into the view model (message thread) and renders one frame
+    /// with the current query text + answer rows. Single render entry point so the drain always
+    /// happens immediately before the draw, on this thread.
+    /// </summary>
+    private void RenderTick()
+    {
+        _viewModel.Drain();
+
+        IReadOnlyList<AnswerRow> rows = _viewModel.Rows;
+        _renderRows.Clear();
+        for (int i = 0; i < rows.Count; i++)
+        {
+            AnswerRow r = rows[i];
+            _renderRows.Add(new RenderRow(r.Text, r.IsError, r.IsCitation));
+        }
+
+        _glassRenderer?.RenderFrame(_inputField.Text, _inputField.CaretIndex, _renderRows);
+    }
+
     private IntPtr WndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
     {
         switch (msg)
@@ -408,7 +453,7 @@ internal sealed class CompositorHost : IDisposable
                 int timerId = (int)wParam;
                 if (timerId == TimerRender)
                 {
-                    _glassRenderer?.RenderFrame(_inputField.Text, _inputField.CaretIndex);
+                    RenderTick();
                     // Automatic preview dump disabled — press Ctrl+Alt+S to dump on demand.
                     return IntPtr.Zero;
                 }
@@ -441,8 +486,13 @@ internal sealed class CompositorHost : IDisposable
                         else if (vk == Win32.VK_RIGHT)  { _inputField.MoveRight(); return IntPtr.Zero; }
                         else if (vk == Win32.VK_HOME)   { _inputField.MoveHome();  return IntPtr.Zero; }
                         else if (vk == Win32.VK_END)    { _inputField.MoveEnd();   return IntPtr.Zero; }
-                        // VK_RETURN (Enter) is intentionally not handled here — reserved for
-                        // Task 4 (submit query / StreamAsync). Leave as a clear seam: fall through.
+                        else if (vk == Win32.VK_RETURN)
+                        {
+                            // Submit the query: route + validate + start the background stream.
+                            // All view-model mutation stays on this message thread.
+                            _viewModel.Submit(_inputField.Text);
+                            return IntPtr.Zero;
+                        }
                     }
                 }
                 break;
@@ -638,7 +688,7 @@ internal sealed class CompositorHost : IDisposable
             uint r = Win32.MsgWaitForMultipleObjectsEx(
                 1, handles, Win32.INFINITE, Win32.QS_ALLINPUT, Win32.MWMO_INPUTAVAILABLE);
             if (r == Win32.WAIT_OBJECT_0)
-                _glassRenderer?.RenderFrame(_inputField.Text, _inputField.CaretIndex);
+                RenderTick();
             // r == WAIT_OBJECT_0 + 1 -> input pending; handled by the drain at loop top.
         }
         Log("Message loop exited cleanly (vsync-paced).");

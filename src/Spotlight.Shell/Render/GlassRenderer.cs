@@ -98,6 +98,10 @@ internal sealed class GlassRenderer : IDisposable
     private string _queryText  = string.Empty;
     private int    _caretIndex = 0;
 
+    // Current answer rows (Task 4), latched each RenderFrame the same way as the query text.
+    // Empty when idle. The renderer never mutates these — they are owned by the view model.
+    private IReadOnlyList<RenderRow> _answerRows = Array.Empty<RenderRow>();
+
     private bool _drawnOnce;
     private long _presentCount;
 
@@ -444,11 +448,14 @@ internal sealed class GlassRenderer : IDisposable
     /// </summary>
     /// <param name="queryText">Current buffer text from <c>TextInputField.Text</c>; empty = show placeholder.</param>
     /// <param name="caretIndex">Insertion-point index within <paramref name="queryText"/>.</param>
-    public void RenderFrame(string queryText = "", int caretIndex = 0)
+    /// <param name="answerRows">Streamed answer rows to draw below the pill (empty when idle).</param>
+    public void RenderFrame(string queryText = "", int caretIndex = 0,
+                            IReadOnlyList<RenderRow>? answerRows = null)
     {
         // Cache the text state so DrawOverlay can use it without passing through every helper.
         _queryText  = queryText;
         _caretIndex = caretIndex;
+        _answerRows = answerRows ?? Array.Empty<RenderRow>();
 
         // Refresh the cached full-monitor capture if a new frame arrived.
         if (_backdrop is not null
@@ -572,6 +579,7 @@ internal sealed class GlassRenderer : IDisposable
         _d2dContext!.Target = target;
         _d2dContext!.BeginDraw();
         _overlay.Draw(_d2dContext!, _width, _height, _queryText, _caretIndex);
+        _overlay.DrawAnswerRows(_d2dContext!, _width, _height, _answerRows);
         _d2dContext!.EndDraw();
         _d2dContext!.Target = null;
     }

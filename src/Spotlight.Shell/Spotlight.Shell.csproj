@@ -28,4 +28,11 @@
   <ItemGroup>
     <ProjectReference Include="..\Spotlight.Core\Spotlight.Core.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- Bundled system prompt asset; loaded at runtime from the app base directory by
+         App/SystemPromptProvider via Spotlight.Core.Ai.SystemPromptCatalog. -->
+    <None Include="system_prompt.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
 </Project>

@@ -7,6 +7,12 @@ using D2D = Vortice.Direct2D1;
 namespace Spotlight.Shell.Render;
 
 /// <summary>
+/// A single answer row handed to the overlay for plain rendering (no animation yet).
+/// Decoupled from the App-layer view model so the renderer has no upward dependency.
+/// </summary>
+internal readonly record struct RenderRow(string Text, bool IsError, bool IsCitation);
+
+/// <summary>
 /// Draws the FOREGROUND of the liquid-glass search pill over the already-rendered dark
 /// glass: the "Search or Ask" placeholder text, an Apple-Intelligence prismatic (rainbow)
 /// caret just before the text, and a microphone glyph on the right.
@@ -43,6 +49,12 @@ internal sealed class ForegroundOverlay : IDisposable
     private D2D.ID2D1SolidColorBrush? _caretBlueBrush;
     // Fallback mic geometry brush (used only if the icon font is unavailable).
     private D2D.ID2D1SolidColorBrush? _micGeomBrush;
+
+    // ---- Answer rows (Task 4: plain text below the pill) ----------------------
+    private IDWriteTextFormat? _answerFormat;   // answer body rows
+    private D2D.ID2D1SolidColorBrush? _answerBrush;    // normal answer text (near-white)
+    private D2D.ID2D1SolidColorBrush? _errorBrush;     // red-ish error rows
+    private D2D.ID2D1SolidColorBrush? _citationBrush;  // dimmed citation chips
 
     private bool _initialized;
 
@@ -98,6 +110,11 @@ internal sealed class ForegroundOverlay : IDisposable
         _caretRedBrush = ctx.CreateSolidColorBrush(new Color4(1.0f, 0.30f, 0.30f, 0.28f));
         _caretBlueBrush = ctx.CreateSolidColorBrush(new Color4(0.35f, 0.55f, 1.0f, 0.28f));
 
+        // Answer-row brushes: near-white body, soft red errors, dimmed citation chips.
+        _answerBrush = ctx.CreateSolidColorBrush(new Color4(0.93f, 0.93f, 0.95f, 1.0f));
+        _errorBrush = ctx.CreateSolidColorBrush(new Color4(1.0f, 0.45f, 0.42f, 1.0f));
+        _citationBrush = ctx.CreateSolidColorBrush(new Color4(0.66f, 0.68f, 0.74f, 1.0f));
+
         _initialized = true;
     }
 
@@ -114,6 +131,7 @@ internal sealed class ForegroundOverlay : IDisposable
 
         _textFormat?.Dispose();
         _micFormat?.Dispose();
+        _answerFormat?.Dispose();
 
         float bodySize = height * 0.30f; // ~45px at h=150
 
@@ -147,6 +165,18 @@ internal sealed class ForegroundOverlay : IDisposable
             micSize);
         _micFormat.TextAlignment = TextAlignment.Center;
         _micFormat.ParagraphAlignment = ParagraphAlignment.Center;
+
+        // Answer body rows: smaller than the query text, top-aligned within each row rect.
+        float answerSize = height * 0.20f; // ~30px at h=150
+        _answerFormat = _dwriteFactory!.CreateTextFormat(
+            "Segoe UI",
+            FontWeight.Normal,
+            FontStyle.Normal,
+            FontStretch.Normal,
+            answerSize);
+        _answerFormat.TextAlignment = TextAlignment.Leading;
+        _answerFormat.ParagraphAlignment = ParagraphAlignment.Near;
+        _answerFormat.WordWrapping = WordWrapping.NoWrap;
 
         _builtForHeight = height;
     }
@@ -292,6 +322,50 @@ internal sealed class ForegroundOverlay : IDisposable
     }
 
     /// <summary>
+    /// Draws the streamed answer rows as plain DirectWrite text, top-to-bottom, starting just
+    /// below the pill. No card geometry, no per-row animation (those are Tasks 5–7) — this
+    /// just makes streaming visible/verifiable. Error rows render red-ish, citation chips
+    /// dimmed. Coordinates are in the overlay's full target space (pill at the top).
+    /// </summary>
+    /// <param name="ctx">Active Direct2D device context (inside BeginDraw).</param>
+    /// <param name="pillWidth">Pill width in physical px (rows are inset to match the pill).</param>
+    /// <param name="pillHeight">Pill height in physical px (the rows begin below this).</param>
+    /// <param name="rows">Answer rows, top-to-bottom.</param>
+    public void DrawAnswerRows(D2D.ID2D1DeviceContext ctx, int pillWidth, int pillHeight,
+                               IReadOnlyList<RenderRow> rows)
+    {
+        if (!_initialized || _answerFormat is null || rows.Count == 0)
+            return;
+        EnsureFormats(pillHeight);
+
+        float h = pillHeight;
+        float left = h * 0.52f;                 // match the query text's left inset
+        float right = pillWidth - h * 0.30f;
+        float rowH = h * 0.26f;                  // line height per row
+        float y = pillHeight + h * 0.10f;        // first row sits just under the pill
+
+        foreach (RenderRow row in rows)
+        {
+            string text = row.Text ?? string.Empty;
+            if (text.Length == 0)
+            {
+                // Blank row from a paragraph break: still advances the cursor.
+                y += rowH;
+                continue;
+            }
+
+            D2D.ID2D1SolidColorBrush brush =
+                row.IsError ? _errorBrush!
+                : row.IsCitation ? _citationBrush!
+                : _answerBrush!;
+
+            var rect = new Vortice.RawRectF(left, y, right, y + rowH);
+            ctx.DrawText(text, _answerFormat!, rect, brush);
+            y += rowH;
+        }
+    }
+
+    /// <summary>
     /// Geometry fallback for the microphone when no Segoe icon font is installed: a
     /// rounded-rect capsule body, an arc cradle, a short stem, and a base line — all in the
     /// light-grey text colour. Drawn with the device context's stroke primitives.
@@ -351,6 +425,10 @@ internal sealed class ForegroundOverlay : IDisposable
 
     public void Dispose()
     {
+        _citationBrush?.Dispose();
+        _errorBrush?.Dispose();
+        _answerBrush?.Dispose();
+        _answerFormat?.Dispose();
         _micGeomBrush?.Dispose();
         _caretBlueBrush?.Dispose();
         _caretRedBrush?.Dispose();

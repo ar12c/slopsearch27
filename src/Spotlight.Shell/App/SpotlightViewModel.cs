@@ -1,0 +1,285 @@
+using System.Collections.Concurrent;
+using Spotlight.Core.Ai;
+using Spotlight.Core.Models;
+using Spotlight.Core.Routing;
+using Spotlight.Core.Settings;
+
+namespace Spotlight.Shell.App;
+
+/// <summary>The high-level UI state of the spotlight panel.</summary>
+internal enum SpotlightState
+{
+    /// <summary>No answer in flight; only the query pill is shown.</summary>
+    Idle,
+
+    /// <summary>An answer is streaming in (rows are being appended).</summary>
+    Streaming,
+
+    /// <summary>The stream completed successfully.</summary>
+    Answered,
+
+    /// <summary>The stream (or a precondition such as a missing key) failed.</summary>
+    Error,
+
+    /// <summary>Settings mode (gear/panel). Parallel mode wired by Task 8 — seam only.</summary>
+    Settings,
+}
+
+/// <summary>One rendered answer row. A row is a single visual line of text.</summary>
+internal sealed class AnswerRow
+{
+    public AnswerRow(string text, bool isError = false, bool isCitation = false)
+    {
+        _text = text;
+        IsError = isError;
+        IsCitation = isCitation;
+    }
+
+    private string _text;
+
+    /// <summary>The row's current text (tokens are appended in place while streaming).</summary>
+    public string Text => _text;
+
+    /// <summary>Red-tinted error row (renderer colours it). </summary>
+    public bool IsError { get; }
+
+    /// <summary>Dimmed citation-chip row (renderer dims it).</summary>
+    public bool IsCitation { get; }
+
+    internal void Append(string s) => _text += s;
+}
+
+/// <summary>
+/// Orchestrates Ask-AI: routes the submitted query, validates settings, starts a background
+/// stream, and exposes the ordered answer rows + state for the renderer.
+///
+/// THREADING CONTRACT (critical):
+///   - The render/message thread is the SINGLE writer of the rows + state. It calls
+///     <see cref="Submit"/>, <see cref="Cancel"/>, and <see cref="Drain"/> (once per frame).
+///   - The background streaming task NEVER touches rows/state directly; it only enqueues
+///     <see cref="AiStreamEvent"/> values onto a <see cref="ConcurrentQueue{T}"/>.
+///   - <see cref="Drain"/> dequeues those events on the message thread and applies them.
+///   This keeps all DirectWrite/Direct2D-visible mutation on the message thread.
+/// </summary>
+internal sealed class SpotlightViewModel
+{
+    private readonly IAiClient _client;
+    private readonly QueryRouter _router = new();
+    private readonly string? _systemPrompt;
+    private readonly Func<SettingsModel> _settingsLoader;
+
+    // Background -> message-thread hand-off. The streaming task is the only enqueuer; Drain
+    // (message thread) is the only dequeuer. Thread-safe by construction. Each event carries
+    // its generation so Drain can drop stragglers from a cancelled/superseded stream.
+    private readonly ConcurrentQueue<GenEvent> _events = new();
+
+    /// <summary>A stream event tagged with the generation that produced it.</summary>
+    private sealed record GenEvent(AiStreamEvent Event, int Generation);
+
+    // Rows + state are owned by the message thread (mutated only in Submit/Cancel/Drain).
+    private readonly List<AnswerRow> _rows = new();
+
+    private CancellationTokenSource? _cts;
+    // The generation a streaming task belongs to. Drain ignores events whose generation is
+    // stale (a newer Submit/Cancel happened), so late events from a cancelled stream are
+    // dropped instead of corrupting the new answer.
+    private int _generation;
+
+    /// <summary>Invoked (on the message thread, from Submit) when the user must add a key.
+    /// Task 8 wires this to actually open the settings panel; may be null.</summary>
+    public Action? RequestOpenSettings { get; set; }
+
+    public SpotlightViewModel(IAiClient client, string? systemPrompt, Func<SettingsModel> settingsLoader)
+    {
+        _client = client ?? throw new ArgumentNullException(nameof(client));
+        _systemPrompt = systemPrompt;
+        _settingsLoader = settingsLoader ?? throw new ArgumentNullException(nameof(settingsLoader));
+    }
+
+    /// <summary>Current UI state. Read on the message thread (render path).</summary>
+    public SpotlightState State { get; private set; } = SpotlightState.Idle;
+
+    /// <summary>The ordered answer rows. Read-only snapshot for the renderer (message thread).</summary>
+    public IReadOnlyList<AnswerRow> Rows => _rows;
+
+    /// <summary>
+    /// Handle Enter. Routes the query, validates settings, and starts a background stream.
+    /// MUST be called on the message thread. Whitespace queries are ignored.
+    /// </summary>
+    public void Submit(string queryText)
+    {
+        if (string.IsNullOrWhiteSpace(queryText))
+            return;
+
+        // Cancel any in-flight stream and reset the answer for the new query.
+        CancelInternal();
+        _rows.Clear();
+        DrainQueueNonApplying(); // discard any stragglers from the previous generation
+
+        string query;
+        try
+        {
+            RouterResult routed = _router.Route(queryText);
+            query = routed.Query; // QueryAction.AskAi for v1
+        }
+        catch (ArgumentException)
+        {
+            return; // defensive: whitespace already filtered above
+        }
+
+        SettingsModel settings = _settingsLoader();
+
+        // Validate before streaming. A missing/invalid key is the common case — surface it
+        // inline and offer to open settings rather than firing a doomed request.
+        if (!SettingsValidator.IsValid(settings))
+        {
+            State = SpotlightState.Error;
+            _rows.Add(new AnswerRow("Add your API key in settings", isError: true));
+            if (RequestOpenSettings is not null)
+                RequestOpenSettings.Invoke();
+            else
+                Log("settings invalid and no RequestOpenSettings hook wired — would open settings.");
+            return;
+        }
+
+        var endpoint = new AiEndpoint(settings.BaseUrl, settings.Model, settings.ApiKey!)
+        {
+            SystemPrompt = _systemPrompt,
+        };
+
+        State = SpotlightState.Streaming;
+
+        int generation = ++_generation;
+        _cts = new CancellationTokenSource();
+        CancellationToken ct = _cts.Token;
+
+        // Background task: enqueue events only. No rows/state mutation here.
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await foreach (AiStreamEvent ev in _client.StreamAsync(query, endpoint, ct).ConfigureAwait(false))
+                {
+                    if (ct.IsCancellationRequested)
+                        break;
+                    _events.Enqueue(new GenEvent(ev, generation));
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Cancellation is normal on a new query / hide.
+            }
+            catch (Exception ex)
+            {
+                // The client contract says it surfaces failures as Error events, but guard
+                // anyway so a background exception never tears down the process.
+                _events.Enqueue(new GenEvent(AiStreamEvent.ForError(ex.Message), generation));
+            }
+        }, ct);
+    }
+
+    /// <summary>
+    /// Drains queued stream events and applies them to rows/state. MUST be called once per
+    /// frame on the message thread, before the render call.
+    /// </summary>
+    public void Drain()
+    {
+        while (_events.TryDequeue(out GenEvent? ev))
+        {
+            if (ev is null || ev.Generation != _generation)
+                continue; // stale event from a cancelled/superseded stream — drop it.
+            Apply(ev.Event);
+        }
+    }
+
+    private void Apply(AiStreamEvent ev)
+    {
+        switch (ev.Kind)
+        {
+            case AiStreamEventKind.Token:
+                if (!string.IsNullOrEmpty(ev.TextDelta))
+                    AppendDelta(ev.TextDelta);
+                break;
+
+            case AiStreamEventKind.Citation:
+                if (ev.Citation is { } c)
+                {
+                    string label = string.IsNullOrWhiteSpace(c.Title) ? c.Url : c.Title;
+                    _rows.Add(new AnswerRow($"[{c.Index}] {label}", isCitation: true));
+                }
+                break;
+
+            case AiStreamEventKind.Done:
+                State = SpotlightState.Answered;
+                break;
+
+            case AiStreamEventKind.Error:
+                _rows.Add(new AnswerRow(ev.Error ?? "Something went wrong.", isError: true));
+                State = SpotlightState.Error;
+                break;
+        }
+    }
+
+    /// <summary>
+    /// Appends a token delta to the answer, splitting on newlines so each '\n' starts a NEW
+    /// row. A leading newline closes the current row; consecutive newlines yield blank rows.
+    /// </summary>
+    private void AppendDelta(string delta)
+    {
+        // Normalise CRLF so a "\r\n" boundary produces a single row break.
+        delta = delta.Replace("\r\n", "\n").Replace('\r', '\n');
+
+        // Ensure there is a current (non-citation, non-error) row to append to.
+        AnswerRow Current()
+        {
+            if (_rows.Count == 0 || _rows[^1].IsCitation || _rows[^1].IsError)
+            {
+                var row = new AnswerRow(string.Empty);
+                _rows.Add(row);
+                return row;
+            }
+            return _rows[^1];
+        }
+
+        int start = 0;
+        for (int i = 0; i < delta.Length; i++)
+        {
+            if (delta[i] == '\n')
+            {
+                Current().Append(delta.Substring(start, i - start));
+                // Newline: start a fresh row for whatever follows.
+                _rows.Add(new AnswerRow(string.Empty));
+                start = i + 1;
+            }
+        }
+        if (start < delta.Length)
+            Current().Append(delta.Substring(start));
+    }
+
+    /// <summary>
+    /// Cancels any in-flight stream (new query OR Hide). MUST be called on the message thread.
+    /// </summary>
+    public void Cancel()
+    {
+        CancelInternal();
+    }
+
+    private void CancelInternal()
+    {
+        // Bump the generation so any events still draining are dropped.
+        _generation++;
+        if (_cts is not null)
+        {
+            try { _cts.Cancel(); } catch (ObjectDisposedException) { }
+            _cts.Dispose();
+            _cts = null;
+        }
+    }
+
+    private void DrainQueueNonApplying()
+    {
+        while (_events.TryDequeue(out _)) { }
+    }
+
+    private static void Log(string m) => Console.WriteLine($"[SpotlightViewModel] {m}");
+}
