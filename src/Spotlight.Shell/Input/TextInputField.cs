@@ -22,10 +22,13 @@ internal sealed class TextInputField
     private int _caretIndex;
     private int _anchor;   // equals _caretIndex when there is no selection
 
+    // Cached string built lazily from _buf; nulled on every _buf mutation.
+    private string? _cachedText;
+
     // ---- Public read surface -----------------------------------------------
 
-    /// <summary>Current text as a string (O(n) — call once per frame, not per keystroke).</summary>
-    public string Text => new string(_buf.ToArray());
+    /// <summary>Current text as a string (O(n) first access per edit, O(1) thereafter).</summary>
+    public string Text => _cachedText ??= new string(_buf.ToArray());
 
     /// <summary>Caret insertion-point index (0 … Text.Length inclusive).</summary>
     public int CaretIndex => _caretIndex;
@@ -52,9 +55,12 @@ internal sealed class TextInputField
         _buf.InsertRange(_caretIndex, text);
         _caretIndex += text.Length;
         _anchor = _caretIndex;
+        _cachedText = null;
     }
 
-    /// <summary>Delete selection, or the character to the left of the caret (Backspace).</summary>
+    /// <summary>Delete selection, or the character to the left of the caret (Backspace).
+    /// NOTE: operates on UTF-16 code units; may split a surrogate pair (e.g. an emoji) —
+    /// documented v1 limitation, consistent with the no-IME scope.</summary>
     public void Backspace()
     {
         if (HasSelection) { DeleteSelection(); return; }
@@ -63,10 +69,13 @@ internal sealed class TextInputField
             _buf.RemoveAt(_caretIndex - 1);
             _caretIndex--;
             _anchor = _caretIndex;
+            _cachedText = null;
         }
     }
 
-    /// <summary>Delete selection, or the character to the right of the caret (Delete key).</summary>
+    /// <summary>Delete selection, or the character to the right of the caret (Delete key).
+    /// NOTE: operates on UTF-16 code units; may split a surrogate pair (e.g. an emoji) —
+    /// documented v1 limitation, consistent with the no-IME scope.</summary>
     public void Delete()
     {
         if (HasSelection) { DeleteSelection(); return; }
@@ -75,6 +84,7 @@ internal sealed class TextInputField
             _buf.RemoveAt(_caretIndex);
             // caret stays at same position; anchor follows
             _anchor = _caretIndex;
+            _cachedText = null;
         }
     }
 
@@ -149,6 +159,7 @@ internal sealed class TextInputField
         _buf.Clear();
         _caretIndex = 0;
         _anchor = 0;
+        _cachedText = null;
     }
 
     // ---- Internal helpers --------------------------------------------------
@@ -161,6 +172,7 @@ internal sealed class TextInputField
         _buf.RemoveRange(start, count);
         _caretIndex = start;
         _anchor = start;
+        _cachedText = null;
     }
 }
 
@@ -177,17 +189,29 @@ internal static class Win32Clipboard
     public static void SetText(string text)
     {
         if (!Win32.OpenClipboard(IntPtr.Zero)) return;
+
+        // Hoisted so the catch block can free hMem if an exception fires before the OS
+        // takes ownership via SetClipboardData.
+        IntPtr hMem = IntPtr.Zero;
+        bool transferred = false;
+
         try
         {
             Win32.EmptyClipboard();
 
             // Allocate moveable global memory: (length+1) * 2 bytes (UTF-16 + NUL terminator).
             int bytes = (text.Length + 1) * 2;
-            IntPtr hMem = Win32.GlobalAlloc(Win32.GMEM_MOVEABLE, (UIntPtr)bytes);
+            hMem = Win32.GlobalAlloc(Win32.GMEM_MOVEABLE, (UIntPtr)bytes);
             if (hMem == IntPtr.Zero) return;
 
             IntPtr ptr = Win32.GlobalLock(hMem);
-            if (ptr == IntPtr.Zero) { Win32.GlobalFree(hMem); return; }
+            if (ptr == IntPtr.Zero)
+            {
+                // Lock failed before any transfer; free the block and bail.
+                Win32.GlobalFree(hMem);
+                hMem = IntPtr.Zero;   // mark freed so the catch does not double-free
+                return;
+            }
             try
             {
                 // Marshal UTF-16 string (includes NUL terminator via UnicodeToBSTR approach).
@@ -207,11 +231,16 @@ internal static class Win32Clipboard
             }
 
             Win32.SetClipboardData(Win32.CF_UNICODETEXT, hMem);
-            // NOTE: after SetClipboardData succeeds the OS owns hMem — do NOT GlobalFree.
+            // After SetClipboardData succeeds the OS owns hMem — do NOT GlobalFree.
+            transferred = true;
         }
         catch
         {
             // Best-effort; clipboard errors must never crash the overlay.
+            // Leak guard: free hMem if an exception fired after GlobalAlloc but before
+            // SetClipboardData transferred ownership to the OS.
+            if (!transferred && hMem != IntPtr.Zero)
+                Win32.GlobalFree(hMem);
         }
         finally
         {
