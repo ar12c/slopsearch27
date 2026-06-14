@@ -228,11 +228,24 @@ float4 PS(VSOut i) : SV_Target
     // The dark tint color drifts from pure black at the crown to a very dark blue-grey at
     // the foot (rgba(42,42,52) = float3(0.165,0.165,0.204)) -- matched from the demo stops.
     // TopShade scales the whole effect: 1.0 = full spec curve, 0 = no gradient.
-    float t         = saturate(i.uv.y);                          // 0 at top, 1 at bottom
-    float gradAlpha = 0.97 * exp(-2.368 * t * t) * TopShade;    // Gaussian decay: convex, matches demo
-    float3 gradColor = lerp(float3(0.0, 0.0, 0.0),              // pure black at the crown
-                            float3(0.165, 0.165, 0.204),         // dark blue-grey at the foot (rgba 42,42,52)
-                            t);
+    //
+    // t is LOCAL to each body panel (spec §13.2): the pill and the answer card each get their
+    // own top-rich -> faint-foot ramp. Using the window-global uv.y would place the card crown
+    // in the faint tail (t≈0.4-0.6) and wash it out. Here we recompute the individual SDFs in
+    // the centered-pixel basis p (same as cPill/cCard) and use the local vertical position
+    // inside whichever body this pixel belongs to. max(2*b.y,1.0) guards divide-by-zero when
+    // the card is collapsed (bCard.y≈0) during the idle / Looking-start state.
+    float sdPill_ = sdSquircle(p - cPill, bPill, rPill, nCorner);
+    float sdCard_ = sdSquircle(p - cCard, bCard, rCard, nCorner);
+
+    float tPill = saturate((p.y - (cPill.y - bPill.y)) / max(2.0 * bPill.y, 1.0)); // 0=pill top, 1=pill bottom
+    float tCard = saturate((p.y - (cCard.y - bCard.y)) / max(2.0 * bCard.y, 1.0)); // 0=card top, 1=card bottom
+    float tLocal = (sdCard_ < sdPill_) ? tCard : tPill;                              // local t for the nearer body
+
+    float gradAlpha = 0.97 * exp(-2.368 * tLocal * tLocal) * TopShade;    // Gaussian decay: convex, matches demo
+    float3 gradColor = lerp(float3(0.0, 0.0, 0.0),                        // pure black at the crown
+                            float3(0.165, 0.165, 0.204),                   // dark blue-grey at the foot (rgba 42,42,52)
+                            tLocal);
     outRGB = lerp(outRGB, gradColor, saturate(gradAlpha));
 
     float a = alphaMask;
