@@ -277,6 +277,20 @@ internal sealed class SpotlightViewModel
         CancelInternal();
     }
 
+    /// <summary>
+    /// Resets to a clean Idle state: cancels any in-flight stream, clears the answer rows and
+    /// any queued stragglers, and returns <see cref="State"/> to <see cref="SpotlightState.Idle"/>.
+    /// Called when the overlay is summoned so each Alt+Space starts fresh (empty pill, no prior
+    /// answer). MUST be called on the message thread.
+    /// </summary>
+    public void Reset()
+    {
+        CancelInternal();
+        _rows.Clear();
+        DrainQueueNonApplying(); // drop any events from the just-cancelled generation
+        State = SpotlightState.Idle;
+    }
+
     private void CancelInternal()
     {
         // Bump FIRST so Drain immediately drops any events from this generation.

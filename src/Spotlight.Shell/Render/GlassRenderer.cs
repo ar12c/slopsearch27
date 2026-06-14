@@ -52,6 +52,7 @@ internal sealed class GlassRenderer : IDisposable
     private ID3D11Texture2D? _cropTex;           // pill-sized desktop crop (RT|SRV)
     private ID3D11Texture2D? _blurTex;           // blurred+saturated backdrop (RT|SRV)
     private D2D.ID2D1Bitmap1? _cropTarget;       // D2D target wrapping _cropTex (effect source)
+    private ID3D11RenderTargetView? _cropRtv;    // RTV over _cropTex, to clear it before a partial (near-border) crop
     private D2D.ID2D1Bitmap1? _blurTarget;       // D2D target wrapping _blurTex (effect dest)
     private D2D.ID2D1Bitmap1? _backbufferTarget; // D2D target wrapping swapchain buffer 0 (overlay)
 
@@ -147,7 +148,7 @@ internal sealed class GlassRenderer : IDisposable
     // The host sets the pill/card centers + half-extents each frame via SetBodyGeometry; these
     // tunables fix the card's shape and the blend so they can be adjusted later. Animation of
     // kBlend / the split is Task 6 — this task is a hard on/off gate.
-    public float CornerExponent = 5.0f;   // superellipse exponent for BOTH blobs (~5 = Apple squircle)
+    public float CornerExponent = 2.0f;   // 2 = circular corners (matches the CSS demo's border-radius): pill = true capsule, card = clean 46px arcs. (~4-5 would be an Apple squircle.)
     public float CardCornerRadius = 46f;  // card corner radius (px) — softer, larger than the pill rim
     // §13.4: neck intentionally disabled — pill and card render as two DISJOINT clean bodies
     // with no smooth-union bridge / side-notch. Both values collapse smin() to plain min()
@@ -489,6 +490,10 @@ internal sealed class GlassRenderer : IDisposable
         _cropTex = _d3dDevice!.CreateTexture2D(texDesc);
         _blurTex = _d3dDevice!.CreateTexture2D(texDesc);
 
+        // RTV over _cropTex so a near-border (partial) crop can clear the uncovered region to
+        // transparent first, rather than leaving last frame's desktop in the off-monitor strip.
+        _cropRtv = _d3dDevice!.CreateRenderTargetView(_cropTex);
+
         // Cache the SRV over _blurTex (stable for the renderer's lifetime).
         _blurSrv = _d3dDevice!.CreateShaderResourceView(_blurTex);
 
@@ -695,8 +700,25 @@ internal sealed class GlassRenderer : IDisposable
         // 1. Crop the pill region out of the full-monitor capture into _cropTex via a GPU
         //    copy. This guarantees _cropTex is SRV/RT-able regardless of the WGC frame's
         //    bind flags, and avoids wrapping the capture as a D2D bitmap.
-        Box srcBox = ComputeSourceBox(capturedTexture);
-        _d3dContext!.CopySubresourceRegion(_cropTex!, 0, 0, 0, 0, capturedTexture, 0, srcBox);
+        //
+        //    The crop is kept WINDOW-ALIGNED: the captured pixel directly behind a window pixel
+        //    lands at the same offset inside _cropTex. Near a screen edge the window extends off
+        //    the monitor, so only the in-bounds part is copied — to the matching destination
+        //    offset (dstX/dstY) — leaving the off-monitor strip cleared. (Clamping the box to the
+        //    monitor instead, as before, slid the whole backdrop and the glass refracted shifted
+        //    content near borders.)
+        bool partial = ComputeSourceBox(capturedTexture, out Box srcBox, out int dstX, out int dstY);
+        if (srcBox.Right > srcBox.Left && srcBox.Bottom > srcBox.Top)
+        {
+            if (partial && _cropRtv is not null)
+                _d3dContext!.ClearRenderTargetView(_cropRtv, new Color4(0f, 0f, 0f, 0f));
+            _d3dContext!.CopySubresourceRegion(_cropTex!, 0, (uint)dstX, (uint)dstY, 0, capturedTexture, 0, srcBox);
+        }
+        else if (_cropRtv is not null)
+        {
+            // Fully off-monitor (degenerate box): nothing valid to sample — clear to transparent.
+            _d3dContext!.ClearRenderTargetView(_cropRtv, new Color4(0f, 0f, 0f, 0f));
+        }
 
         // 2. Blur + saturation (D2D) from _cropTex -> _blurTex.
         var ctx = _d2dContext!;
@@ -850,13 +872,22 @@ internal sealed class GlassRenderer : IDisposable
     /// The pill's source region inside the captured full-monitor texture, clamped to the
     /// texture so the GPU copy never reads out of bounds.
     /// </summary>
-    private Box ComputeSourceBox(ID3D11Texture2D captured)
+    /// <summary>
+    /// Computes the WINDOW-ALIGNED crop of the monitor capture for this frame. Returns the
+    /// (monitor-clamped) source box plus the destination offset inside <c>_cropTex</c> so the
+    /// in-bounds backdrop stays pixel-aligned with the window even when it straddles a screen
+    /// edge. Returns <c>true</c> when the copy does NOT fill the whole crop texture (so the caller
+    /// clears the uncovered strip first); <c>false</c> for a full, edge-clear crop.
+    /// </summary>
+    private bool ComputeSourceBox(ID3D11Texture2D captured, out Box srcBox, out int dstX, out int dstY)
     {
         var desc = captured.Description;
         int monW = (int)desc.Width;
         int monH = (int)desc.Height;
 
-        int left = 0, top = 0;
+        // Unclamped, window-aligned origin of the crop inside the monitor texture. May go negative
+        // or past the monitor when the window straddles a screen edge.
+        int leftU = 0, topU = 0;
         if (Win32.GetWindowRect(_hwnd, out Win32.RECT wr))
         {
             IntPtr hmon = Win32.MonitorFromWindow(_hwnd, Win32.MONITOR_DEFAULTTONEAREST);
@@ -867,16 +898,25 @@ internal sealed class GlassRenderer : IDisposable
                 originX = mi.rcMonitor.Left;
                 originY = mi.rcMonitor.Top;
             }
-            left = wr.Left - originX + _cropOffsetX;
-            top = wr.Top - originY + _cropOffsetY;
+            leftU = wr.Left - originX + _cropOffsetX;
+            topU = wr.Top - originY + _cropOffsetY;
         }
 
-        // Clamp so [left, left+_width) x [top, top+_height) stays inside the monitor texture.
-        left = Math.Clamp(left, 0, Math.Max(0, monW - _width));
-        top = Math.Clamp(top, 0, Math.Max(0, monH - _height));
-        int right = Math.Min(monW, left + _width);
-        int bottom = Math.Min(monH, top + _height);
-        return new Box(left, top, 0, right, bottom, 1);
+        // Clamp ONLY the source rectangle to the monitor; the destination offset (how far the
+        // window's top-left sits off the monitor) keeps the copied pixels window-aligned.
+        int srcLeft = Math.Clamp(leftU, 0, monW);
+        int srcTop = Math.Clamp(topU, 0, monH);
+        int srcRight = Math.Clamp(leftU + _width, 0, monW);
+        int srcBottom = Math.Clamp(topU + _height, 0, monH);
+
+        dstX = srcLeft - leftU;   // ≥ 0 whenever the source box is non-degenerate (caller-guarded)
+        dstY = srcTop - topU;
+
+        srcBox = new Box(srcLeft, srcTop, 0, srcRight, srcBottom, 1);
+
+        return dstX > 0 || dstY > 0
+               || (srcRight - srcLeft) < _width
+               || (srcBottom - srcTop) < _height;
     }
 
     private void DrawStaticFallback()
@@ -1085,6 +1125,16 @@ internal sealed class GlassRenderer : IDisposable
     /// <summary>Resumes live desktop capture when the overlay is re-summoned.</summary>
     public void ResumeCapture() => _backdrop?.Resume();
 
+    /// <summary>
+    /// Drops the cached full-monitor capture so the next <see cref="RenderFrame"/> draws the
+    /// static fallback (not the stale desktop) until a fresh WGC frame arrives. Called on
+    /// summon, right after <see cref="ResumeCapture"/>: the capture session was disposed while
+    /// hidden, so the owned cache holds the desktop from BEFORE the overlay was last dismissed —
+    /// refracting it for a frame or two reads as "the background is a snapshot of what was there
+    /// previously". Invalidating it makes the first visible frame use only genuinely fresh content.
+    /// </summary>
+    public void InvalidateBackdropCache() => _haveCache = false;
+
     public void Dispose()
     {
         _backdrop?.Dispose();
@@ -1102,6 +1152,7 @@ internal sealed class GlassRenderer : IDisposable
         _vertexShader?.Dispose();
         _backbufferRtv?.Dispose();
         _blurSrv?.Dispose();
+        _cropRtv?.Dispose();
         _cropTarget?.Dispose();
         _blurTarget?.Dispose();
         _backbufferTarget?.Dispose();

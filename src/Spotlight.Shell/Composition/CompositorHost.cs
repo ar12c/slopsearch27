@@ -265,11 +265,39 @@ internal sealed class CompositorHost : IDisposable
         // false via Hide(). If we set it afterwards, a transient deactivation would leave the
         // window shown but _visible=false, inverting the toggle forever.
         _visible = true;
+
+        // Fresh state on every summon: clear the query buffer + answer rows + state, and reset the
+        // morph machine so the next summon shows an empty, idle pill (not the previous query/answer).
+        _inputField.Clear();
+        _viewModel.Reset();
+        ResetMorphState();
+
         _glassRenderer?.ResumeCapture();
+        // Drop the renderer's cached full-monitor capture: the capture session was disposed while
+        // hidden, so the cache holds the desktop from BEFORE dismissal. Without this, the first
+        // visible frames refract that stale snapshot until the resumed capture produces a fresh
+        // frame. Invalidating forces the static fallback for those 1–2 frames instead.
+        _glassRenderer?.InvalidateBackdropCache();
         Win32.ShowWindow(_hwnd, Win32.SW_SHOW);
         Win32.SetForegroundWindow(_hwnd);
         Win32.SetFocus(_hwnd);
-        Log("Overlay summoned (shown, foreground, focused; capture resumed).");
+        Log("Overlay summoned (shown, foreground, focused; state reset; capture resumed + cache invalidated).");
+    }
+
+    /// <summary>
+    /// Resets the scale-up morph phase machine to fully idle so a fresh summon renders only the
+    /// pill (no leftover open or mid-collapse card from the previous session). The card geometry
+    /// is re-derived from <see cref="SpotlightState.Idle"/> on the next render tick.
+    /// </summary>
+    private void ResetMorphState()
+    {
+        _phase = MorphPhase.None;
+        _lastState = SpotlightState.Idle;
+        _phaseStartSec = (float)_animClock.Elapsed.TotalSeconds;
+        _curCardHalfX = 0f; _curCardHalfY = 0f;
+        _curCornerR = LookCornerRadius; _curCardOpen = 0f; _curLookToAnswer = 0f;
+        _curCardCenterY = 0f;
+        _trackTargetHalfY = -1f;
     }
 
     /// <summary>Hides the overlay (SW_HIDE — no close) and pauses live capture to save battery.
