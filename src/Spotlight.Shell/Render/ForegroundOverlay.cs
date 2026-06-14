@@ -85,6 +85,63 @@ internal sealed class ForegroundOverlay : IDisposable
         IReadOnlyList<string> Models, int SelectedModel, bool ModelFocused,
         string? Notice);
 
+    /// <summary>
+    /// THE single source of truth for the settings-panel layout, shared by the overlay draw
+    /// (<see cref="DrawSettingsPanel"/>) and the host hit-test (<c>CompositorHost.HandleSettingsClick</c>)
+    /// so the two can never drift. Given the pill height and the panel rect (TARGET px), it yields the
+    /// field-box rects, the model-list metrics, and the visible-list bottom the draw clamps to.
+    ///
+    /// <para>Lives in the Render layer; Composition already depends on Render, so the host consuming it
+    /// respects the layering boundary (and Render still depends on nothing upward).</para>
+    /// </summary>
+    public readonly struct SettingsLayout
+    {
+        // ---- Geometry the draw and hit-test both consume (all tunable; scale off the pill height) --
+        public readonly float Left;        // inner content left
+        public readonly float Right;       // inner content right
+        public readonly float BaseUrlBoxTop;
+        public readonly float ApiKeyBoxTop;
+        public readonly float ModelListTop; // y of the first model row
+        public readonly float BoxH;
+        public readonly float RowH;
+        public readonly float BoxRadius;
+        public readonly float TextPadX;
+        public readonly float LabelH;
+        // Hint / visible-list bounds: rows only draw (and hit) while ry + RowH <= ListBottom.
+        public readonly float HintTop;
+        public readonly float HintH;
+        public readonly float ListBottom;
+
+        public SettingsLayout(float pillHeight, float panelLeft, float panelTop,
+                              float panelWidth, float panelHeight)
+        {
+            float h = pillHeight;
+            float padX     = h * 0.28f;  // left/right inner padding   // tunable
+            float top      = panelTop + h * 0.22f; // first label baseline area  // tunable
+            LabelH         = h * 0.20f;  // section label band height  // tunable
+            BoxH           = h * 0.34f;  // editable field box height  // tunable
+            float fieldGap = h * 0.14f;  // gap below a field box before the next label  // tunable
+            RowH           = h * 0.26f;  // model list row height      // tunable
+            BoxRadius      = h * 0.10f;  // field/box corner radius    // tunable
+            TextPadX       = h * 0.10f;  // text inset inside a box     // tunable
+
+            Left  = panelLeft + padX;
+            Right = panelLeft + panelWidth - padX;
+
+            // Base URL: label then box.
+            BaseUrlBoxTop = top + LabelH;
+            // API Key: gap, label, box.
+            ApiKeyBoxTop  = BaseUrlBoxTop + BoxH + fieldGap + LabelH;
+            // Model: gap, label, then the list.
+            ModelListTop  = ApiKeyBoxTop + BoxH + fieldGap + LabelH;
+
+            // Reserve room for the hint at the foot; the list fills the gap between here and it.
+            HintH      = h * 0.22f;  // tunable
+            HintTop    = panelTop + panelHeight - HintH - h * 0.10f;  // tunable
+            ListBottom = HintTop - h * 0.06f;  // tunable
+        }
+    }
+
     // ---- Device-dependent (Direct2D) ------------------------------------------
     private D2D.ID2D1SolidColorBrush? _textBrush;
     private D2D.ID2D1GradientStopCollection? _caretStops;
@@ -870,44 +927,34 @@ internal sealed class ForegroundOverlay : IDisposable
         EnsureFormats(pillHeight);
         if (_settingsFieldFormat is null) return;
 
-        float h = pillHeight;
-
-        // ---- Layout constants (all tunable; scale off the pill height) ---------------------
-        float padX     = h * 0.28f;  // left/right inner padding
-        float top      = panelTop + h * 0.22f; // first label baseline area
-        float labelH   = h * 0.20f;  // section label band height
-        float boxH     = h * 0.34f;  // editable field box height
-        float fieldGap = h * 0.14f;  // gap below a field box before the next label
-        float rowH     = h * 0.26f;  // model list row height
-        float boxRadius = h * 0.10f; // field/box corner radius
-
-        float left  = panelLeft + padX;
-        float right = panelLeft + panelWidth - padX;
-        float textPadX = h * 0.10f;  // text inset inside a box
+        // Single layout source shared with the host hit-test (so draw + hit-test can't drift).
+        var lay = new SettingsLayout(pillHeight, panelLeft, panelTop, panelWidth, panelHeight);
+        float left = lay.Left, right = lay.Right;
+        float labelH = lay.LabelH, boxH = lay.BoxH, rowH = lay.RowH;
+        float boxRadius = lay.BoxRadius, textPadX = lay.TextPadX;
 
         // ---- Base URL field ---------------------------------------------------------------
-        float y = top;
+        float y = lay.BaseUrlBoxTop - labelH;
         DrawFieldLabel(ctx, "Base URL", left, y, labelH);
         y += labelH;
         DrawFieldBox(ctx, view.BaseUrlText, view.BaseUrlCaret, view.BaseUrlFocused,
                      left, right, y, boxH, boxRadius, textPadX);
-        y += boxH + fieldGap;
 
         // ---- API Key field (text is already masked to dots by the host) --------------------
+        y = lay.ApiKeyBoxTop - labelH;
         DrawFieldLabel(ctx, "API Key", left, y, labelH);
         y += labelH;
         DrawFieldBox(ctx, view.ApiKeyMasked, view.ApiKeyCaret, view.ApiKeyFocused,
                      left, right, y, boxH, boxRadius, textPadX);
-        y += boxH + fieldGap;
 
         // ---- Model label + list -----------------------------------------------------------
-        DrawFieldLabel(ctx, "Model", left, y, labelH);
-        y += labelH;
+        DrawFieldLabel(ctx, "Model", left, lay.ModelListTop - labelH, labelH);
+        y = lay.ModelListTop;
 
         // Reserve room for the hint at the foot; the list fills the gap between here and it.
-        float hintH    = h * 0.22f;
-        float hintTop  = panelTop + panelHeight - hintH - h * 0.10f;
-        float listBottom = hintTop - h * 0.06f;
+        float hintH    = lay.HintH;
+        float hintTop  = lay.HintTop;
+        float listBottom = lay.ListBottom;
 
         if (view.Models.Count == 0)
         {

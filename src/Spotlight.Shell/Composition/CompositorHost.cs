@@ -77,6 +77,9 @@ internal sealed class CompositorHost : IDisposable
     private readonly ConcurrentQueue<(int token, IReadOnlyList<string> ids)> _settingsFetchQueue = new();
     private int _settingsFetchToken;
     private CancellationTokenSource? _settingsFetchCts;
+    // Single shared client for background model fetches (one HttpClient) — reused across opens
+    // instead of allocating a new AiClient/HttpClient each time settings is opened.
+    private readonly AiClient _settingsAiClient = new();
 
     private int _dumpIndex;
     private bool _vsyncPaced;   // true when the host loop paces on the frame-latency waitable
@@ -436,7 +439,7 @@ internal sealed class CompositorHost : IDisposable
             IReadOnlyList<string> ids;
             try
             {
-                ids = await new AiClient().ListModelsAsync(endpoint, ct).ConfigureAwait(false);
+                ids = await _settingsAiClient.ListModelsAsync(endpoint, ct).ConfigureAwait(false);
             }
             catch
             {
@@ -1206,10 +1209,10 @@ internal sealed class CompositorHost : IDisposable
         => x >= r.Left && x < r.Right && y >= r.Top && y < r.Bottom;
 
     /// <summary>
-    /// Routes a click inside the open settings panel to the field/model under the cursor. Mirrors the
-    /// overlay's <c>DrawSettingsPanel</c> layout (same pill-height-derived constants) so the hit
-    /// regions line up with what's drawn. Returns true when the click landed in the panel (so the
-    /// caller suppresses the drag); false when it landed outside the card rect.
+    /// Routes a click inside the open settings panel to the field/model under the cursor. Consumes the
+    /// SAME <see cref="ForegroundOverlay.SettingsLayout"/> the overlay draws from (keyed off one
+    /// pill-height value) so the hit regions can't drift from what's drawn. Returns true when the click
+    /// landed in the panel (so the caller suppresses the drag); false when it landed outside the card rect.
     /// </summary>
     private bool HandleSettingsClick(int x, int y)
     {
@@ -1222,34 +1225,27 @@ internal sealed class CompositorHost : IDisposable
         if (x < panelLeft || x >= panelLeft + panelWidth || y < panelTop || y >= panelTop + panelHeight)
             return false; // outside the card — let the drag handler have it.
 
-        // Layout constants MUST match ForegroundOverlay.DrawSettingsPanel (keyed off the pill height).
-        float h = _pillHeight;
-        float padX     = h * 0.28f;
-        float top      = panelTop + h * 0.22f;
-        float labelH   = h * 0.20f;
-        float boxH     = h * 0.34f;
-        float fieldGap = h * 0.14f;
-        float rowH     = h * 0.26f;
-
-        float left  = panelLeft + padX;
-        float right = panelLeft + panelWidth - padX;
+        // ONE shared layout source with the overlay draw, keyed off the SAME pill-height value the
+        // renderer feeds DrawSettingsPanel — so the hit regions can't drift from what's drawn.
+        var lay = new ForegroundOverlay.SettingsLayout(
+            _glassRenderer.SettingsPillHeightPx, panelLeft, panelTop, panelWidth, panelHeight);
 
         // Base URL box.
-        float by = top + labelH;
-        if (y >= by && y < by + boxH) { _settingsPanel.FocusField(SettingsPanel.Field.BaseUrl); return true; }
-        by += boxH + fieldGap;
+        if (y >= lay.BaseUrlBoxTop && y < lay.BaseUrlBoxTop + lay.BoxH)
+        { _settingsPanel.FocusField(SettingsPanel.Field.BaseUrl); return true; }
 
         // API Key box.
-        by += labelH;
-        if (y >= by && y < by + boxH) { _settingsPanel.FocusField(SettingsPanel.Field.ApiKey); return true; }
-        by += boxH + fieldGap;
+        if (y >= lay.ApiKeyBoxTop && y < lay.ApiKeyBoxTop + lay.BoxH)
+        { _settingsPanel.FocusField(SettingsPanel.Field.ApiKey); return true; }
 
-        // Model label + list. The list starts just below the Model label.
-        by += labelH;
-        if (y >= by && x >= left && x < right)
+        // Model list. Clamp to the SAME visible region the overlay draws (rows only render while
+        // ry + RowH <= ListBottom); a click in the blank area below the visible list must NOT select
+        // a hidden model.
+        if (y >= lay.ModelListTop && x >= lay.Left && x < lay.Right)
         {
-            int idx = (int)((y - by) / rowH);
-            if (idx >= 0 && idx < _settingsPanel.Models.Count)
+            int idx = (int)((y - lay.ModelListTop) / lay.RowH);
+            float rowTop = lay.ModelListTop + idx * lay.RowH;
+            if (idx >= 0 && idx < _settingsPanel.Models.Count && rowTop + lay.RowH <= lay.ListBottom)
             {
                 _settingsPanel.SelectModelAt(idx);
                 return true;
@@ -1382,6 +1378,8 @@ internal sealed class CompositorHost : IDisposable
     {
         // Cancel any in-flight stream so the CTS is cleaned up even if Hide() was never called.
         _viewModel?.Cancel();
+        // Cancel + dispose any pending settings model fetch (e.g. disposed while settings is open).
+        CancelSettingsFetch();
         RemoveTrayIcon();
         _glassRenderer?.Dispose();
         _glassRenderer = null;

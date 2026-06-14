@@ -193,6 +193,14 @@ internal sealed class GlassRenderer : IDisposable
     public Vortice.RawRectF GearRectPx => _overlay?.GearRect ?? default;
 
     /// <summary>
+    /// The pill height (TARGET px) the overlay keys its settings layout off — the SAME
+    /// <c>round(_pillHeightPx)</c> value <see cref="DrawOverlay"/> passes to
+    /// <see cref="ForegroundOverlay.DrawSettingsPanel"/>. The host hit-test consumes this (not its own
+    /// stored pill height) so draw + hit-test share one source.
+    /// </summary>
+    public int SettingsPillHeightPx => (int)MathF.Round(_pillHeightPx > 0 ? _pillHeightPx : _height);
+
+    /// <summary>
     /// The current card rect in TARGET px (top-left origin), derived from the shader-basis card
     /// center/half-extents. The host uses it to hit-test the settings model list. Width/height are
     /// zero when the card is collapsed.
