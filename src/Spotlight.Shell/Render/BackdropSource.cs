@@ -148,6 +148,10 @@ internal sealed class BackdropSource : IDisposable
     {
         if (!_supported || _paused)
             return;
+        // Unsubscribe before disposing the session (mirrors Dispose) so no FrameArrived fires
+        // against a torn-down session while paused. Resume re-subscribes.
+        if (_framePool is not null)
+            _framePool.FrameArrived -= OnFrameArrived;
         try { _session?.Dispose(); } catch { /* ignore */ }
         _session = null;
         // Drop any stashed frame so we don't hand the renderer a stale buffer on resume.
@@ -176,12 +180,29 @@ internal sealed class BackdropSource : IDisposable
             Log("Resume skipped: frame pool/item unavailable.");
             return;
         }
-        _session = _framePool.CreateCaptureSession(_item);
-        try { _session.IsCursorCaptureEnabled = false; } catch { /* older build */ }
-        try { _session.IsBorderRequired = false; } catch { /* older build / no access */ }
-        _session.StartCapture();
-        _paused = false;
-        Log("Capture resumed (session re-created; overlay summoned).");
+        // Re-subscribe (Pause unsubscribed) before re-creating the session.
+        _framePool.FrameArrived += OnFrameArrived;
+        try
+        {
+            _session = _framePool.CreateCaptureSession(_item);
+            try { _session.IsCursorCaptureEnabled = false; } catch { /* older build */ }
+            try { _session.IsBorderRequired = false; } catch { /* older build / no access */ }
+            _session.StartCapture();
+            _paused = false;
+            Log("Capture resumed (session re-created; overlay summoned).");
+        }
+        catch (Exception ex)
+        {
+            // A WGC failure here would otherwise propagate across the native WndProc callback
+            // boundary (Alt+Space -> Summon -> ResumeCapture) and crash the process. Disable
+            // further capture (static fallback) and keep state consistent.
+            Log($"Resume failed ({ex.Message}); disabling live capture (static fallback).");
+            _framePool.FrameArrived -= OnFrameArrived;
+            try { _session?.Dispose(); } catch { /* ignore */ }
+            _session = null;
+            _supported = false;
+            _paused = false;
+        }
     }
 
     /// <summary>

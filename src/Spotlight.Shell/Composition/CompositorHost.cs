@@ -139,7 +139,11 @@ internal sealed class CompositorHost : IDisposable
                 case "ctrl": case "control": mods |= Win32.MOD_CONTROL; break;
                 case "shift": mods |= Win32.MOD_SHIFT; break;
                 case "space": vk = Win32.VK_SPACE; break;
-                default: /* leave vk as Space until the settings layer parses more keys */ break;
+                default:
+                    // Only the default's keys are recognised yet; surface misconfigurations
+                    // instead of silently mapping an unknown token to Space.
+                    Log($"ParseHotkey: unrecognised key token '{raw}' in \"{spec}\"; falling back to Space.");
+                    break;
             }
         }
         if (mods == 0) mods = Win32.MOD_ALT; // never register a modifier-less global hotkey
@@ -150,11 +154,17 @@ internal sealed class CompositorHost : IDisposable
     /// resumes live capture. Instant: no animation (card-collapse is a later task).</summary>
     private void Summon()
     {
+        if (_visible)
+            return;
+        // Set _visible BEFORE ShowWindow/SetForegroundWindow/SetFocus: those deliver WM_ACTIVATE
+        // synchronously, and a WA_INACTIVE arriving mid-call must be able to flip _visible back to
+        // false via Hide(). If we set it afterwards, a transient deactivation would leave the
+        // window shown but _visible=false, inverting the toggle forever.
+        _visible = true;
         _glassRenderer?.ResumeCapture();
         Win32.ShowWindow(_hwnd, Win32.SW_SHOW);
         Win32.SetForegroundWindow(_hwnd);
         Win32.SetFocus(_hwnd);
-        _visible = true;
         Log("Overlay summoned (shown, foreground, focused; capture resumed).");
     }
 
@@ -183,7 +193,6 @@ internal sealed class CompositorHost : IDisposable
     /// </summary>
     private void AddTrayIcon()
     {
-        var hInstance = Win32.GetModuleHandle(null);
         _trayData = new Win32.NOTIFYICONDATA
         {
             cbSize = (uint)Marshal.SizeOf<Win32.NOTIFYICONDATA>(),
@@ -195,7 +204,11 @@ internal sealed class CompositorHost : IDisposable
             szTip = "Spotlight — Ask AI (Alt+Space)",
         };
         _trayAdded = Win32.Shell_NotifyIcon(Win32.NIM_ADD, ref _trayData);
-        Log(_trayAdded ? "Tray icon added (right-click: Summon / Quit)." : "Shell_NotifyIcon(NIM_ADD) failed.");
+        if (_trayAdded)
+            Log("Tray icon added (right-click: Summon / Quit).");
+        else
+            Log($"Shell_NotifyIcon(NIM_ADD) failed, GetLastError={Marshal.GetLastWin32Error()} " +
+                "(no tray icon; summon via the hotkey).");
     }
 
     private void RemoveTrayIcon()
@@ -431,8 +444,12 @@ internal sealed class CompositorHost : IDisposable
                 HandleCommand((uint)((long)wParam & 0xFFFF));
                 return IntPtr.Zero;
             case Win32.WM_CLOSE:
-                // A close request just hides — real exit is the tray Quit (PostQuitMessage).
-                Hide();
+                // While visible, a close request just hides (real exit is the tray Quit). But an
+                // EXTERNAL WM_CLOSE while hidden (logoff/WM_ENDSESSION, polite taskkill) must be
+                // allowed to tear the window down, or it never reaches WM_DESTROY/PostQuitMessage
+                // and the message loop hangs. Hide() no-ops when hidden, so destroy explicitly.
+                if (_visible) Hide();
+                else Win32.DestroyWindow(hWnd);
                 return IntPtr.Zero;
             case Win32.WM_DESTROY:
                 RemoveTrayIcon();
