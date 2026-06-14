@@ -12,6 +12,9 @@ internal enum SpotlightState
     /// <summary>No answer in flight; only the query pill is shown.</summary>
     Idle,
 
+    /// <summary>Query submitted, awaiting the first token. The "Looking into it…" pill is shown.</summary>
+    Looking,
+
     /// <summary>An answer is streaming in (rows are being appended).</summary>
     Streaming,
 
@@ -147,7 +150,9 @@ internal sealed class SpotlightViewModel
             SystemPrompt = _systemPrompt,
         };
 
-        State = SpotlightState.Streaming;
+        // Enter the Looking state immediately. The card surface is shown while we wait for
+        // the first token; the Apply(Token) path below transitions Looking → Streaming.
+        State = SpotlightState.Looking;
 
         int generation = ++_generation;
         _cts = new CancellationTokenSource();
@@ -200,6 +205,11 @@ internal sealed class SpotlightViewModel
         switch (ev.Kind)
         {
             case AiStreamEventKind.Token:
+                // First token of this stream: transition Looking → Streaming. Subsequent tokens
+                // leave State alone (already Streaming). Done/Error from Looking still work
+                // because those branches set their own terminal states unconditionally below.
+                if (State == SpotlightState.Looking)
+                    State = SpotlightState.Streaming;
                 if (!string.IsNullOrEmpty(ev.TextDelta))
                     AppendDelta(ev.TextDelta);
                 break;

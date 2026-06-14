@@ -451,6 +451,7 @@ internal sealed class CompositorHost : IDisposable
 
         SpotlightState state = _viewModel.State;
         bool cardShown = _renderRows.Count > 0
+                         || state == SpotlightState.Looking
                          || state == SpotlightState.Streaming
                          || state == SpotlightState.Answered
                          || state == SpotlightState.Error;
