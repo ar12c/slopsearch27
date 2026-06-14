@@ -158,6 +158,21 @@ internal sealed class GlassRenderer : IDisposable
     private Vector2 _bCard = Vector2.Zero;     // zero-size = absent
     private float _kBlend = 1f;
     private float _cardOpen = 0f;
+    // Card corner radius for THIS frame (px). Task 6 animates the morph 22px-equiv -> 46px, so
+    // the radius is now per-frame state rather than the fixed CardCornerRadius tunable.
+    // Initialised to the tunable so any caller using the legacy 5-arg overload still gets 46px.
+    private float _cardCornerRadius = 46f;
+
+    // ---- Morph seam for Tasks 5 (Looking content) & 6 (per-row reveal) --------
+    // lookToAnswer: 0 while the small "Looking into it…" pill is shown, advancing to 1 as the
+    // card morphs into the answer panel. The foreground overlay reads it to crossfade the
+    // "Looking into it…" content out (opacity 1->0) and the answer content in (0->1). Exposed
+    // read-only; written each frame by SetBodyGeometry.
+    public float LookToAnswer { get; private set; }
+    // True while the card region is in the Looking OR morph phase (i.e. the small pill is or was
+    // just visible and has not fully become the answer panel). Lets the overlay decide whether to
+    // draw the spinner/label at all. Exposed for Task 5.
+    public bool InLookingPhase { get; private set; }
 
     // Pill placement in TARGET (top-left origin) pixels, derived from the window-centre-origin
     // geometry passed to SetBodyGeometry. The foreground overlay (query text + caret + mic, and
@@ -169,14 +184,50 @@ internal sealed class GlassRenderer : IDisposable
     private float _rowsTopPx;   // y (target px) where the first answer row is drawn (inside the card)
 
     /// <summary>
-    /// Sets the merged-body geometry for the next frame, in render-target pixels with the
-    /// ORIGIN AT THE RT CENTER (the same basis the shader uses: p = uv*PillSize - PillSize/2).
-    /// When <paramref name="cardShown"/> is false the card is collapsed offscreen with zero
-    /// size and the gate is off, so only the pill renders (and looks unchanged from today).
-    /// No animation — Task 6 animates kBlend / the split.
+    /// Legacy 5-arg seam (hard on/off). Kept so older callers compile; it forwards to the
+    /// animated overload with a full-open card (cardOpen 1 / lookToAnswer 1 / fixed
+    /// <see cref="CardCornerRadius"/>) when shown, or a fully-collapsed card when hidden.
+    /// New code (the CompositorHost phase machine) should call the animated overload below.
     /// </summary>
     public void SetBodyGeometry(Vector2 pillCenter, Vector2 pillHalf,
                                 Vector2 cardCenter, Vector2 cardHalf, bool cardShown)
+    {
+        if (cardShown)
+            SetBodyGeometry(pillCenter, pillHalf, cardCenter, cardHalf,
+                            CardCornerRadius, cardOpen: 1f, lookToAnswer: 1f, inLookingPhase: false);
+        else
+            SetBodyGeometry(pillCenter, pillHalf,
+                            new Vector2(0f, 100000f), Vector2.Zero,
+                            CardCornerRadius, cardOpen: 0f, lookToAnswer: 0f, inLookingPhase: false);
+    }
+
+    /// <summary>
+    /// Sets the ANIMATED merged-body geometry for the next frame, in render-target pixels with
+    /// the ORIGIN AT THE RT CENTER (the same basis the shader uses: p = uv*PillSize - PillSize/2).
+    ///
+    /// <para>The CompositorHost phase machine (Task 6) feeds eased values every frame:</para>
+    /// <list type="bullet">
+    ///   <item><paramref name="cardCenter"/>/<paramref name="cardHalf"/> — the card rect for this
+    ///     frame. During the Looking-entrance the rect is the small "Looking into it…" pill
+    ///     (~172x40 equiv, scaled .55->1); during the morph it widens to full width and grows
+    ///     downward. The caller is responsible for keeping the TOP edge anchored (top-center
+    ///     origin) by moving the center as the half-height changes.</item>
+    ///   <item><paramref name="cardCornerRadius"/> — animated corner radius (px). The morph eases
+    ///     it from the looking-pill radius (~20px) to <see cref="CardCornerRadius"/> (46px).</item>
+    ///   <item><paramref name="cardOpen"/> — 0..1 card-content gate, fed to the shader cbuffer.
+    ///     0 when fully collapsed/idle, 1 once the card body is present (pill or answer).</item>
+    ///   <item><paramref name="lookToAnswer"/> — 0 (looking) .. 1 (answer) crossfade for the
+    ///     overlay (Task 5).</item>
+    ///   <item><paramref name="inLookingPhase"/> — true while the looking pill / morph is active,
+    ///     so the overlay knows to draw the spinner+label (Task 5).</item>
+    /// </list>
+    /// When <paramref name="cardOpen"/> is 0 AND the half-extents are zero, the card is treated as
+    /// absent (collapsed offscreen, smin contribution negligible) so only the pill renders.
+    /// </summary>
+    public void SetBodyGeometry(Vector2 pillCenter, Vector2 pillHalf,
+                                Vector2 cardCenter, Vector2 cardHalf,
+                                float cardCornerRadius, float cardOpen,
+                                float lookToAnswer, bool inLookingPhase)
     {
         _cPill = pillCenter;
         _bPill = pillHalf;
@@ -189,25 +240,37 @@ internal sealed class GlassRenderer : IDisposable
         _pillHeightPx = pillHalf.Y * 2f;
         _pillLeftPx = (pillCenter.X + halfW) - pillHalf.X;
         _pillTopPx = (pillCenter.Y + halfH) - pillHalf.Y;
-        // Answer rows begin just inside the card's top (when shown); otherwise just below the
-        // pill (harmless — rows only draw when there are rows, which implies the card is shown).
+        // Answer rows begin just inside the card's top. The card top moves as it grows downward;
+        // recompute it from the live card rect so rows stay anchored to the (animated) top edge.
         float cardTopPx = (cardCenter.Y + halfH) - cardHalf.Y;
         _rowsTopPx = cardTopPx + _pillHeightPx * 0.18f;
 
-        if (cardShown)
+        // A card with effectively zero area is "absent": collapse it far offscreen so its smin
+        // contribution is negligible and clamp the gate off. This is the idle / fully-collapsed
+        // state — only the pill renders. (Guards divide-by-nothing in the shader's SDF too.)
+        bool absent = cardOpen <= 0f && cardHalf.X <= 0.5f && cardHalf.Y <= 0.5f;
+        if (absent)
         {
-            _cCard = cardCenter;
-            _bCard = cardHalf;
-            _kBlend = KBlendOpen;
-            _cardOpen = 1f;
-        }
-        else
-        {
-            _cCard = new Vector2(0f, 100000f); // far below: smin contribution is negligible
+            _cCard = new Vector2(0f, 100000f);
             _bCard = Vector2.Zero;
             _kBlend = KBlendClosed;
             _cardOpen = 0f;
         }
+        else
+        {
+            _cCard = cardCenter;
+            _bCard = cardHalf;
+            _kBlend = KBlendOpen;
+            _cardOpen = cardOpen < 0f ? 0f : (cardOpen > 1f ? 1f : cardOpen);
+        }
+
+        // Animated corner radius (never the fixed tunable). Clamp to a sane floor and to half the
+        // card's short side so the squircle stays well-formed as the card collapses.
+        float rMax = MathF.Max(1f, MathF.Min(_bCard.X, _bCard.Y));
+        _cardCornerRadius = MathF.Max(1f, MathF.Min(cardCornerRadius, rMax));
+
+        LookToAnswer = lookToAnswer < 0f ? 0f : (lookToAnswer > 1f ? 1f : lookToAnswer);
+        InLookingPhase = inLookingPhase;
     }
 
     /// <summary>
@@ -737,7 +800,7 @@ internal sealed class GlassRenderer : IDisposable
             // rPill keeps the pill a full capsule (corner radius = its short half-extent), so
             // the pill looks unchanged from the single-SDF era. rCard/nCorner shape the card.
             rPill = MathF.Min(CornerRadiusMax, MathF.Min(_bPill.X, _bPill.Y)),
-            rCard = CardCornerRadius,
+            rCard = _cardCornerRadius,
             nCorner = CornerExponent,
             cPill = _cPill,
             bPill = _bPill,

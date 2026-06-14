@@ -8,6 +8,7 @@ using Spotlight.Core.Ai;
 using Spotlight.Shell.App;
 using Spotlight.Shell.Input;
 using Spotlight.Shell.Interop;
+using Spotlight.Shell.Motion;
 using Spotlight.Shell.Render;
 
 namespace Spotlight.Shell.Composition;
@@ -74,6 +75,67 @@ internal sealed class CompositorHost : IDisposable
     private int _cardHeight;
     private int _winWidth;
     private int _winHeight;
+
+    // ===================== Scale-up morph animation (spec §13.3/§13.4) =====================
+    // The card geometry is driven as a Spring/ease animation over time, replacing the old hard
+    // on/off gate. The reference of record is web-demo/spotlight-demo.html: a SCALE-UP morph
+    // (the smin neck stays disabled — this is NOT a metaball split).
+    //
+    // Phases:
+    //   None         — fully idle/hidden; only the pill renders, card collapsed (cardOpen 0).
+    //   LookEntrance — Idle→Looking: the small "Looking into it…" pill POPS in (scale .55→1,
+    //                  Spring) below the search bar. cardOpen ramps in; lookToAnswer stays 0.
+    //   Morph        — Looking→Streaming: the small pill MORPHS into the answer panel — widens to
+    //                  full card width (Spring), grows downward (top edge anchored = top-center
+    //                  origin), corner radius eases (~20px→46px, EaseInOut), and the crossfade
+    //                  lookToAnswer advances 0→1 (~.2s). The morph "from" is captured at the
+    //                  moment of transition so it springs from wherever the entrance had reached.
+    //   Tracking     — Streaming/Answered: the card height eases toward the height needed for the
+    //                  current row count as rows arrive (animated, not stepped). Full width, 46px.
+    //   Collapse     — dismiss→Idle/hidden: width/height shrink back toward the looking pill, fast
+    //                  (~.22s), then the card is gone (→None).
+    //
+    // All timings are demo-derived STARTING POINTS in seconds; the user tunes the final feel from
+    // screenshots (§9, §13.5). Spring == cubic-bezier(.32,1.35,.5,1) (the demo's --spring).
+    private enum MorphPhase { None, LookEntrance, Morph, Tracking, Collapse }
+
+    // Animation clock. A single Stopwatch gives monotonic seconds on the render thread; we never
+    // read wall-clock time (no DST/leap jitter) and never touch it off-thread.
+    private readonly System.Diagnostics.Stopwatch _animClock = System.Diagnostics.Stopwatch.StartNew();
+    private MorphPhase _phase = MorphPhase.None;
+    private float _phaseStartSec;                       // _animClock seconds when _phase began
+    private SpotlightState _lastState = SpotlightState.Idle; // to detect transitions each tick
+
+    // Geometry snapshot captured at the START of a phase so springs interpolate FROM wherever the
+    // previous phase had reached (no pops when phases chain mid-flight). All in window-centre-origin
+    // px to match the shader basis. *_card* are the card rect; cornerR is its corner radius.
+    private float _fromCardCenterY, _fromCardHalfX, _fromCardHalfY, _fromCornerR, _fromCardOpen, _fromLookToAnswer;
+
+    // Current eased values produced each tick (also serve as the "from" snapshot source).
+    private float _curCardCenterY, _curCardHalfX, _curCardHalfY, _curCornerR, _curCardOpen, _curLookToAnswer;
+
+    // Tracking-phase per-growth-step spring state: when the content height target changes (a new
+    // row), the height spring re-seeds from the current value and restarts at _trackStartSec.
+    private float _trackTargetHalfY = -1f; // sentinel so the first Tracking frame always seeds
+    private float _trackStartSec;
+
+    // --- Phase durations (seconds) — demo transitions, tunable -------------------------------
+    private const float LookEntranceDur = 0.34f; // demo: transform .34s spring (pop-in)
+    private const float MorphDur        = 0.36f; // demo: width .36s spring (the slowest morph leg)
+    private const float MorphRadiusDur  = 0.32f; // demo: border-radius .32s ease
+    private const float MorphCrossfade  = 0.20f; // demo: .answer-inner opacity .2s ease
+    private const float TrackHeightDur  = 0.32f; // demo: height .32s spring (per-growth-step)
+    private const float CollapseDur     = 0.22f; // demo: collapse width→172 height→0 ~.22s
+
+    // --- "Looking into it…" small-pill geometry (physical px) — demo 172x40, scale .55→1 ------
+    // These map the demo's CSS-logical px to native physical px as PROPORTIONS of the search bar;
+    // the user tunes exact numbers via screenshots. Width is a fraction of the pill width so the
+    // small pill reads as a child of the search bar; height is a fixed compact band.
+    private const float LookPillWidthFrac = 0.62f;  // small pill width as a fraction of pill width
+    private const float LookPillHeight    = 40f;    // small pill height (px, demo 40)
+    private const float LookCornerRadius  = 20f;    // small pill corner radius (px, demo ~22 capsule)
+    private const float CardFullCornerR   = 46f;    // answer panel corner radius (px, demo 46)
+    private const float PopStartScale     = 0.55f;  // demo: transform scale(.55) entrance start
 
     // Self-driven drag state. We move the window via SetWindowPos instead of handing off to
     // Windows' modal move loop, so the vsync-paced render loop keeps running and the live
@@ -416,20 +478,25 @@ internal sealed class CompositorHost : IDisposable
             _renderRows.Add(new RenderRow(r.Text, r.IsError, r.IsCitation));
         }
 
-        // Feed the merged-body geometry to the shader. Coordinates are render-target pixels
-        // with the ORIGIN AT THE WINDOW CENTRE (the basis the shader uses: p = uv*size - size/2).
-        // The pill stays top-centred and unmoved; the card sits below it with a gap. The card is
-        // shown (fused to the pill) only when there is answer content — Streaming/Answered/Error
-        // or any rows — otherwise it is collapsed offscreen so ONLY the pill renders (Task 5 is a
-        // hard on/off gate; Task 6 animates the split).
+        // Advance the scale-up morph phase machine and feed the eased card geometry to the
+        // shader. Coordinates are render-target pixels with the ORIGIN AT THE WINDOW CENTRE (the
+        // basis the shader uses: p = uv*size - size/2). The pill stays top-centred and unmoved;
+        // the card below it animates (Looking pop-in → morph → height-tracking → collapse). See
+        // UpdateBodyGeometry for the phase machine.
         UpdateBodyGeometry();
 
         _glassRenderer?.RenderFrame(_inputField.Text, _inputField.CaretIndex, _renderRows);
     }
 
     /// <summary>
-    /// Computes the pill + card centres/half-extents (window-centre-origin px) and the show/hide
-    /// gate from the view-model state, then hands them to the renderer's merged-body shader.
+    /// Advances the scale-up morph phase machine and feeds the eased card geometry to the shader.
+    /// Runs once per render tick on the message/render thread (no new threads; the SpringEvaluator
+    /// calls are static + allocation-free, so the hot path stays clean).
+    ///
+    /// <para>Coordinates are render-target pixels with the ORIGIN AT THE WINDOW CENTRE — the basis
+    /// the shader uses (p = uv*size - size/2; y grows DOWNWARD). The pill stays top-centred and
+    /// unmoved; only the card animates below it. Top-center growth is preserved by deriving the
+    /// card centre from a fixed TOP edge plus the (animated) half-height.</para>
     /// </summary>
     private void UpdateBodyGeometry()
     {
@@ -439,24 +506,225 @@ internal sealed class CompositorHost : IDisposable
         float halfW = _winWidth * 0.5f;
         float halfH = _winHeight * 0.5f;
 
-        // Pill: top-centred, inset by `margin` from the window top. Centre in top-left px is
-        // (winW/2, margin + pillHeight/2); shift to window-centre origin by subtracting (halfW,halfH).
+        // ---- Pill: top-centred, inset by `margin`; never animated. -------------------------
         var pillCenter = new Vector2(0f, (_margin + _pillHeight * 0.5f) - halfH);
         var pillHalf   = new Vector2(_pillWidth * 0.5f, _pillHeight * 0.5f);
 
-        // Card: directly below the pill with `_cardGap` of clear space, same width as the pill.
-        float cardTopY = _margin + _pillHeight + _cardGap;             // top-left px
-        var cardCenter = new Vector2(0f, (cardTopY + _cardHeight * 0.5f) - halfH);
-        var cardHalf   = new Vector2(_pillWidth * 0.5f, _cardHeight * 0.5f);
+        // ---- Static layout reference values (window-centre-origin px). ---------------------
+        // The card's TOP edge is fixed at pill-bottom + gap; the card grows DOWNWARD from there,
+        // so the top edge is the morph's transform-origin (top center). Both the small looking
+        // pill and the full answer card share this same top edge.
+        float cardTopY  = (_margin + _pillHeight + _cardGap) - halfH;   // fixed top edge
+        float fullHalfX = _pillWidth * 0.5f;                            // answer card = pill width
 
+        // Height the answer card needs for the CURRENT row count (animated toward in Tracking).
+        // Falls back to the reserved _cardHeight when there are no rows yet (e.g. just-streaming).
+        float contentHalfY = ComputeContentHalfHeight();
+
+        // Small "Looking into it…" pill geometry (the morph's start shape).
+        float lookHalfX = (_pillWidth * LookPillWidthFrac) * 0.5f;
+        float lookHalfY = LookPillHeight * 0.5f;
+
+        // ---- Detect view-model state transitions and (re)start phases. ---------------------
         SpotlightState state = _viewModel.State;
-        bool cardShown = _renderRows.Count > 0
-                         || state == SpotlightState.Looking
-                         || state == SpotlightState.Streaming
-                         || state == SpotlightState.Answered
-                         || state == SpotlightState.Error;
+        float now = (float)_animClock.Elapsed.TotalSeconds;
 
-        _glassRenderer.SetBodyGeometry(pillCenter, pillHalf, cardCenter, cardHalf, cardShown);
+        if (state != _lastState)
+        {
+            HandleStateTransition(_lastState, state, now);
+            _lastState = state;
+        }
+
+        // ---- Evaluate the active phase into _cur* (eased, window-centre-origin px). ---------
+        float elapsed = now - _phaseStartSec;
+        EvaluatePhase(state, elapsed, cardTopY, fullHalfX, contentHalfY, lookHalfX, lookHalfY);
+
+        // ---- Hand the eased geometry to the renderer. --------------------------------------
+        // Derive the card centre from the FIXED top edge + the eased half-height so the top stays
+        // anchored (transform-origin: top center) as the card grows/shrinks. _curCardCenterY is
+        // recomputed here rather than eased directly so anchoring is exact every frame.
+        float cardCenterY = cardTopY + _curCardHalfY;
+        var cardCenter = new Vector2(0f, cardCenterY);
+        var cardHalf   = new Vector2(_curCardHalfX, _curCardHalfY);
+
+        bool inLooking = _phase == MorphPhase.LookEntrance
+                         || (_phase == MorphPhase.Morph && _curLookToAnswer < 1f);
+
+        _glassRenderer.SetBodyGeometry(
+            pillCenter, pillHalf,
+            cardCenter, cardHalf,
+            _curCornerR, _curCardOpen, _curLookToAnswer, inLooking);
+    }
+
+    /// <summary>
+    /// Reacts to a view-model state change by starting the appropriate morph phase and snapshotting
+    /// the current eased geometry as the spring's "from" so chained phases never pop. Called once
+    /// per state change (the caller guards on state != _lastState).
+    /// </summary>
+    private void HandleStateTransition(SpotlightState from, SpotlightState to, float now)
+    {
+        // Snapshot wherever the animation currently is, so the new phase springs FROM here.
+        SnapshotFrom();
+        _phaseStartSec = now;
+
+        switch (to)
+        {
+            case SpotlightState.Looking:
+                // Idle→Looking: the small pill pops in (scale .55→1).
+                _phase = MorphPhase.LookEntrance;
+                break;
+
+            case SpotlightState.Streaming:
+                // Looking→Streaming (first token): morph the small pill into the answer panel.
+                _phase = MorphPhase.Morph;
+                break;
+
+            case SpotlightState.Answered:
+            case SpotlightState.Error:
+                // Stream finished / errored. If we never went through Morph (e.g. an error fired
+                // straight from Looking), start the morph so the panel still opens; otherwise keep
+                // tracking the final content height.
+                _phase = (from == SpotlightState.Looking) ? MorphPhase.Morph : MorphPhase.Tracking;
+                break;
+
+            case SpotlightState.Idle:
+            default:
+                // Dismiss/collapse — shrink the card back toward the pill, fast.
+                _phase = (from == SpotlightState.Idle) ? MorphPhase.None : MorphPhase.Collapse;
+                break;
+        }
+
+        // Reset the Tracking re-seed sentinel for every phase EXCEPT Tracking itself, so the first
+        // Tracking frame (whether entered directly here or via the Morph handoff) always seeds its
+        // height spring from the current value rather than a stale target from a previous query.
+        if (_phase != MorphPhase.Tracking)
+            _trackTargetHalfY = -1f;
+    }
+
+    /// <summary>Captures the current eased geometry as the next phase's spring origin.</summary>
+    private void SnapshotFrom()
+    {
+        _fromCardHalfX     = _curCardHalfX;
+        _fromCardHalfY     = _curCardHalfY;
+        _fromCornerR       = _curCornerR;
+        _fromCardOpen      = _curCardOpen;
+        _fromLookToAnswer  = _curLookToAnswer;
+        _fromCardCenterY   = _curCardCenterY;
+    }
+
+    /// <summary>
+    /// Produces the eased card half-extents / corner radius / cardOpen / lookToAnswer for the
+    /// current phase + elapsed time into the _cur* fields. Pure interpolation — no clock reads.
+    /// </summary>
+    private void EvaluatePhase(SpotlightState state, float elapsed,
+                               float cardTopY, float fullHalfX, float contentHalfY,
+                               float lookHalfX, float lookHalfY)
+    {
+        switch (_phase)
+        {
+            case MorphPhase.None:
+                // Fully idle/hidden: card absent. Only the pill renders.
+                _curCardHalfX = 0f; _curCardHalfY = 0f;
+                _curCornerR = LookCornerRadius; _curCardOpen = 0f; _curLookToAnswer = 0f;
+                break;
+
+            case MorphPhase.LookEntrance:
+            {
+                // Small pill pops in: scale .55→1 (Spring) on a fixed lookHalfX×lookHalfY box,
+                // opacity (cardOpen) eases in faster (~opacity .18s). lookToAnswer stays 0.
+                float scale = SpringEvaluator.Value(PopStartScale, 1f, elapsed, LookEntranceDur, Curve.Spring);
+                _curCardHalfX = lookHalfX * scale;
+                _curCardHalfY = lookHalfY * scale;
+                _curCornerR   = LookCornerRadius;
+                _curCardOpen  = SpringEvaluator.Value(_fromCardOpen, 1f, elapsed, 0.18f, Curve.EaseOut);
+                _curLookToAnswer = 0f;
+                break;
+            }
+
+            case MorphPhase.Morph:
+            {
+                // Small pill → answer panel: width springs to full, height springs to content
+                // (top-anchored), corner radius eases to 46, crossfade lookToAnswer advances 0→1.
+                _curCardHalfX = SpringEvaluator.Value(_fromCardHalfX, fullHalfX, elapsed, MorphDur, Curve.Spring);
+                _curCardHalfY = SpringEvaluator.Value(_fromCardHalfY, MathF.Max(contentHalfY, lookHalfY), elapsed, MorphDur, Curve.Spring);
+                _curCornerR   = SpringEvaluator.Value(_fromCornerR, CardFullCornerR, elapsed, MorphRadiusDur, Curve.EaseInOut);
+                _curCardOpen  = 1f;
+                _curLookToAnswer = SpringEvaluator.Value(_fromLookToAnswer, 1f, elapsed, MorphCrossfade, Curve.EaseInOut);
+
+                // When the morph completes, hand off to Tracking so later rows keep growing it.
+                if (elapsed >= MorphDur)
+                {
+                    SnapshotFrom();
+                    _phase = MorphPhase.Tracking;
+                    _phaseStartSec += MorphDur; // keep the clock continuous (no extra elapsed jump)
+                    _trackTargetHalfY = -1f;    // force the first Tracking frame to seed its spring
+                }
+                break;
+            }
+
+            case MorphPhase.Tracking:
+            {
+                // Full-width answer panel; height eases toward the current content height as rows
+                // arrive (animated, not stepped). Width/corner are already settled. If the target
+                // height changed since the phase began (a new row), re-seed the spring from current.
+                float targetHalfY = MathF.Max(contentHalfY, lookHalfY);
+                if (MathF.Abs(targetHalfY - _trackTargetHalfY) > 0.5f)
+                {
+                    // New growth step: re-anchor the spring from where we are now.
+                    _fromCardHalfY = _curCardHalfY;
+                    _trackTargetHalfY = targetHalfY;
+                    _trackStartSec = (float)_animClock.Elapsed.TotalSeconds;
+                }
+                float te = (float)_animClock.Elapsed.TotalSeconds - _trackStartSec;
+                _curCardHalfX = fullHalfX;
+                _curCardHalfY = SpringEvaluator.Value(_fromCardHalfY, _trackTargetHalfY, te, TrackHeightDur, Curve.Spring);
+                _curCornerR   = CardFullCornerR;
+                _curCardOpen  = 1f;
+                _curLookToAnswer = 1f;
+                break;
+            }
+
+            case MorphPhase.Collapse:
+            {
+                // Reverse: shrink width/height back toward the small looking pill, then gone.
+                _curCardHalfX = SpringEvaluator.Value(_fromCardHalfX, 0f, elapsed, CollapseDur, Curve.EaseInOut);
+                _curCardHalfY = SpringEvaluator.Value(_fromCardHalfY, 0f, elapsed, CollapseDur, Curve.EaseInOut);
+                _curCornerR   = SpringEvaluator.Value(_fromCornerR, LookCornerRadius, elapsed, CollapseDur, Curve.EaseInOut);
+                _curCardOpen  = SpringEvaluator.Value(_fromCardOpen, 0f, elapsed, CollapseDur, Curve.EaseInOut);
+                _curLookToAnswer = SpringEvaluator.Value(_fromLookToAnswer, 0f, elapsed, MorphCrossfade, Curve.EaseInOut);
+                if (elapsed >= CollapseDur)
+                {
+                    _phase = MorphPhase.None;
+                    _curCardHalfX = 0f; _curCardHalfY = 0f; _curCardOpen = 0f; _curLookToAnswer = 0f;
+                }
+                break;
+            }
+        }
+
+        // Record the anchored card-centre Y for the next SnapshotFrom (top-center growth).
+        _curCardCenterY = cardTopY + _curCardHalfY;
+    }
+
+    /// <summary>
+    /// The card half-height (px) needed to hold the current answer rows, in window-centre-origin
+    /// units. Uses the reserved <see cref="_cardHeight"/> as the full target; until per-row metrics
+    /// exist (Task 6 owns row layout), it scales the reserved height by how many rows are present
+    /// vs. a nominal capacity, so the panel visibly grows as rows stream in without overshooting
+    /// the reserved (and window-clipped) card region. Never returns more than the reserved height.
+    /// </summary>
+    private float ComputeContentHalfHeight()
+    {
+        float fullHalfY = _cardHeight * 0.5f;
+        int rows = _renderRows.Count;
+        if (rows <= 0)
+            return fullHalfY * 0.35f; // a compact panel the instant streaming starts (pre-rows)
+
+        // Nominal rows that fill the reserved card. Tunable; the user calibrates via screenshots.
+        const int NominalRowCapacity = 8;
+        float frac = MathF.Min(1f, rows / (float)NominalRowCapacity);
+        // Floor so even one row shows a readable panel; ceil at the reserved height (window clip).
+        float halfY = fullHalfY * MathF.Max(0.35f, frac);
+        return MathF.Min(fullHalfY, halfY);
     }
 
     private IntPtr WndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
