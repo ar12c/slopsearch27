@@ -1,5 +1,8 @@
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.Numerics;
 
+using Spotlight.Shell.Motion;
 using Vortice.Mathematics;
 using Vortice.DirectWrite;
 using D2D = Vortice.Direct2D1;
@@ -69,6 +72,40 @@ internal sealed class ForegroundOverlay : IDisposable
     private D2D.ID2D1SolidColorBrush? _lookingLabelBrush; // label text
 
     private bool _initialized;
+
+    // ---- Task 6: per-row answer reveal animation state -----------------------
+    // A Stopwatch that starts on first use and never resets; we read its elapsed
+    // seconds as the clock source so every row-start time is in the same epoch.
+    // This is a single long-running clock — cheap to read on every frame.
+    private readonly Stopwatch _revealClock = Stopwatch.StartNew();
+
+    // Start times (in _revealClock seconds) for each row, indexed by row position.
+    // Capacity grows lazily; never deallocated between frames (only cleared on reset).
+    // Invariant: indices 0.._trackedRowCount-1 always have a valid start time.
+    private readonly List<float> _rowRevealTimes = new();
+
+    // The row count we saw on the previous DrawAnswerRows call, used to detect:
+    //   * growth  → stamp newly-appeared indices (never re-stamp existing ones)
+    //   * shrink / zero → new query has started; reset all start times
+    private int _trackedRowCount;
+
+    // Per-row reveal tuning constants (all tunable by adjusting the values; the
+    // web-demo reference is in web-demo/spotlight-demo.html, .row + @keyframes rowReveal).
+    // Rise: from 9 logical px down to 0 (Spring curve overshoots past 0 → -2px rebound,
+    //       then settles to 0 — matching the 70%-keyframe overshoot in the CSS).
+    private const float RevealRiseFrom    = 9f;    // start Y offset (logical px, positive = below)  (tunable)
+    private const float RevealDuration    = 0.26f; // total rise duration in seconds                  (tunable)
+    private const float RevealOpacityDur  = 0.20f; // opacity ramp duration (slightly faster)         (tunable)
+    // Stagger: rows that appear in the same frame get a per-index stagger so they cascade
+    // rather than all appearing at once. 50ms per index matches the CSS stagger.
+    private const float RevealStagger     = 0.05f; // seconds between consecutive row start times     (tunable)
+    // Blur approximation: for the first BlurFraction of the reveal draw the text twice
+    // more with tiny ±1px Y offsets at BlurAlphaScale fraction of the row's current opacity.
+    // This fakes a directional motion-blur/softness during the rise without a real GPU blur.
+    // Set BlurAlphaScale = 0f to disable the faked blur and use pure opacity+rise only.
+    private const float BlurFraction      = 0.40f; // portion of reveal where the fake blur is active (tunable)
+    private const float BlurAlphaScale    = 0.28f; // opacity of each extra ghost pass              (tunable)
+    private const float BlurOffsetPx      = 1.0f;  // Y offset for each ghost pass (px)              (tunable)
 
     /// <summary>
     /// Creates the DirectWrite factory + text formats (device-independent) and the
@@ -360,46 +397,216 @@ internal sealed class ForegroundOverlay : IDisposable
     }
 
     /// <summary>
-    /// Draws the streamed answer rows as plain DirectWrite text, top-to-bottom, starting just
-    /// below the pill. No card geometry, no per-row animation (those are Tasks 5–7) — this
-    /// just makes streaming visible/verifiable. Error rows render red-ish, citation chips
-    /// dimmed. Coordinates are in the overlay's full target space (pill at the top).
+    /// Draws the streamed answer rows with a per-row reveal animation (Task 6):
+    /// each new row enters with a rise, spring-rebound overshoot, and blur→sharp
+    /// fade-in, staggered top-to-bottom as rows arrive.
+    ///
+    /// <para>
+    /// <b>Animation contract (mirrors <c>web-demo/spotlight-demo.html</c> <c>@keyframes rowReveal</c>):</b>
+    /// <list type="bullet">
+    ///   <item>Y offset: <see cref="RevealRiseFrom"/> → 0, <see cref="Curve.Spring"/> over
+    ///         <see cref="RevealDuration"/> seconds. The Spring curve's y1=1.35 overshoot
+    ///         pushes progress briefly past 1.0, driving Y below 0 (the −2px rebound
+    ///         at 70% in the CSS), then settling to exactly 0.</item>
+    ///   <item>Opacity: 0 → 1, <see cref="Curve.EaseOut"/> over <see cref="RevealOpacityDur"/> seconds.</item>
+    ///   <item>Blur approximation: during the first <see cref="BlurFraction"/> of the reveal,
+    ///         two extra ghost passes are drawn at ±<see cref="BlurOffsetPx"/> Y offset and
+    ///         <see cref="BlurAlphaScale"/> of the current opacity to fake a directional soft-blur.
+    ///         The ghosts fade to nothing as the row sharpens.</item>
+    /// </list>
+    /// </para>
+    ///
+    /// <para>
+    /// <b>Per-row state lifecycle:</b>
+    /// <list type="bullet">
+    ///   <item>Growth: newly-appeared row indices are stamped with a start time =
+    ///         now + index × <see cref="RevealStagger"/>. Existing indices are never
+    ///         re-stamped, so appending text to the last row does NOT restart its animation.</item>
+    ///   <item>Reset: if <c>rows.Count</c> drops below the previously-tracked count (a new
+    ///         query has cleared <c>_rows</c> in the view model), all state is cleared so the
+    ///         next answer set animates fresh.</item>
+    /// </list>
+    /// </para>
+    ///
+    /// <para>
+    /// Settled rows (elapsed ≥ duration) draw identically to the old static path with zero
+    /// overhead beyond a cheap arithmetic check — no residual offset or alpha.
+    /// </para>
     /// </summary>
     /// <param name="ctx">Active Direct2D device context (inside BeginDraw).</param>
     /// <param name="pillWidth">Pill width in physical px (rows are inset to match the pill).</param>
-    /// <param name="pillHeight">Pill height in physical px (the rows begin below this).</param>
-    /// <param name="rows">Answer rows, top-to-bottom.</param>
+    /// <param name="pillHeight">Pill height in physical px (rows begin below this).</param>
+    /// <param name="rows">Answer rows top-to-bottom, passed fresh each frame.</param>
+    /// <param name="pillLeft">Pill left edge in target px.</param>
+    /// <param name="rowsTop">Y coordinate where the first row begins in target px.</param>
     public void DrawAnswerRows(D2D.ID2D1DeviceContext ctx, int pillWidth, int pillHeight,
                                IReadOnlyList<RenderRow> rows,
                                float pillLeft, float rowsTop)
     {
         if (!_initialized || _answerFormat is null || rows.Count == 0)
+        {
+            // If rows went to zero (new query), reset reveal state so the next answer
+            // set animates fresh from the beginning.
+            if (rows.Count == 0 && _trackedRowCount > 0)
+            {
+                _rowRevealTimes.Clear();
+                _trackedRowCount = 0;
+            }
             return;
+        }
         EnsureFormats(pillHeight);
 
         float h = pillHeight;
-        float left = pillLeft + h * 0.52f;          // match the query text's left inset
+        float left  = pillLeft + h * 0.52f;         // matches the query text's left inset
         float right = pillLeft + pillWidth - h * 0.30f;
-        float rowH = h * 0.26f;                      // line height per row
-        float y = rowsTop;                           // first row sits inside the card region
+        float rowH  = h * 0.26f;                    // line height per row (tunable)
 
-        foreach (RenderRow row in rows)
+        // ---- Detect reset (shrink) or growth and update reveal start times ------
+        int currentCount = rows.Count;
+
+        if (currentCount < _trackedRowCount)
         {
+            // Row count shrank — a new query started. Clear everything so the fresh
+            // answer set plays the full reveal animation.
+            _rowRevealTimes.Clear();
+            _trackedRowCount = 0;
+        }
+
+        // Read the clock once per DrawAnswerRows call (shared across all rows this frame).
+        float nowSec = (float)_revealClock.Elapsed.TotalSeconds;
+
+        if (currentCount > _trackedRowCount)
+        {
+            // New rows arrived. Stamp each new index with a staggered start time.
+            // Rows that already have a start time (index < _trackedRowCount) are left alone —
+            // this is the critical invariant: appending text to the last row (same index) must
+            // NOT restart its animation, so we only stamp indices >= _trackedRowCount.
+            for (int newIdx = _trackedRowCount; newIdx < currentCount; newIdx++)
+            {
+                // Stagger: each successive new row starts RevealStagger seconds later,
+                // so if three rows appear in one frame they cascade rather than firing together.
+                float startTime = nowSec + newIdx * RevealStagger;
+                if (newIdx < _rowRevealTimes.Count)
+                    _rowRevealTimes[newIdx] = startTime;  // shouldn't happen, but guard
+                else
+                    _rowRevealTimes.Add(startTime);
+            }
+            _trackedRowCount = currentCount;
+        }
+
+        // ---- Draw each row with its reveal state --------------------------------
+        float y = rowsTop;
+
+        for (int i = 0; i < rows.Count; i++)
+        {
+            RenderRow row = rows[i];
             string text = row.Text ?? string.Empty;
+
             if (text.Length == 0)
             {
-                // Blank row from a paragraph break: still advances the cursor.
+                // Blank row (paragraph break): advance Y without drawing.
                 y += rowH;
                 continue;
             }
 
+            // --- Compute reveal progress for this row ---
+            float startTime = i < _rowRevealTimes.Count ? _rowRevealTimes[i] : nowSec;
+            float elapsed   = MathF.Max(0f, nowSec - startTime);
+
+            // If the row hasn't started yet (staggered future start), skip drawing it
+            // entirely — it is not yet visible. This matches opacity=0 at the start of
+            // the keyframes. (elapsed is 0 here; we skip to avoid drawing fully-hidden text.)
+            if (elapsed <= 0f)
+            {
+                y += rowH;
+                continue;
+            }
+
+            // Y offset: SpringEvaluator.Value(9, 0, elapsed, 0.26s, Spring).
+            // The Spring curve overshoots progress past 1.0, momentarily pushing Y
+            // below 0 (negative = upward) — that is the -2px rebound at 70% in the
+            // CSS @keyframes. Once elapsed >= RevealDuration the evaluator clamps to
+            // exactly 0 (no residual offset).
+            float offsetY = SpringEvaluator.Value(RevealRiseFrom, 0f, elapsed, RevealDuration, Curve.Spring);
+
+            // Opacity: EaseOut ramp over RevealOpacityDur seconds, clamped [0,1].
+            float opacity = Math.Clamp(
+                SpringEvaluator.Progress(elapsed, RevealOpacityDur, Curve.EaseOut),
+                0f, 1f);
+
+            // Fast-path: row is fully settled (elapsed well past duration, opacity = 1).
+            // Draw exactly as the old static code path with no overhead.
+            bool settled = elapsed >= RevealDuration && opacity >= 1f;
+
             D2D.ID2D1SolidColorBrush brush =
-                row.IsError ? _errorBrush!
+                row.IsError    ? _errorBrush!
                 : row.IsCitation ? _citationBrush!
                 : _answerBrush!;
 
-            var rect = new Vortice.RawRectF(left, y, right, y + rowH);
-            ctx.DrawText(text, _answerFormat!, rect, brush);
+            float drawY = y + offsetY;   // apply the spring rise/rebound offset
+
+            if (settled)
+            {
+                // Settled row: zero offset, full opacity — identical to the pre-animation path.
+                var rect = new Vortice.RawRectF(left, y, right, y + rowH);
+                ctx.DrawText(text, _answerFormat!, rect, brush);
+            }
+            else
+            {
+                // Animated row: adjust brush opacity, optionally draw ghost blur passes,
+                // then draw the real text. Always restore the brush opacity in a finally.
+                float prevOpacity = brush.Opacity;
+                try
+                {
+                    // Apply reveal opacity to the shared brush.
+                    brush.Opacity = prevOpacity * opacity;
+
+                    var rect = new Vortice.RawRectF(left, drawY, right, drawY + rowH);
+
+                    // --- Blur approximation (cheap, allocation-free) ---
+                    // During the first BlurFraction of the reveal, draw two ghost passes at
+                    // ±BlurOffsetPx Y offset with BlurAlphaScale of the current opacity to
+                    // approximate the blur→sharp transition. The ghost strength fades to zero
+                    // at BlurFraction of the animation so fully-risen rows are crisp.
+                    // If BlurAlphaScale is 0 or elapsed is past the blur window, the if-guard
+                    // ensures zero extra draw calls — no overhead on settled rows.
+                    float blurProgress = elapsed / (RevealDuration * BlurFraction); // 0→1 over blur window
+                    if (BlurAlphaScale > 0f && blurProgress < 1f)
+                    {
+                        // Ghost opacity diminishes as the blur window closes.
+                        // At blurProgress=0 ghost is at full scale; at 1 it is zero.
+                        float ghostAlpha = prevOpacity * opacity * BlurAlphaScale * (1f - blurProgress);
+                        float savedOp = brush.Opacity;
+                        try
+                        {
+                            brush.Opacity = ghostAlpha;
+
+                            // Ghost above (leads the motion — slightly ahead of the text's rise)
+                            var ghostUpRect = new Vortice.RawRectF(
+                                left, drawY - BlurOffsetPx, right, drawY - BlurOffsetPx + rowH);
+                            ctx.DrawText(text, _answerFormat!, ghostUpRect, brush);
+
+                            // Ghost below (trails the motion)
+                            var ghostDownRect = new Vortice.RawRectF(
+                                left, drawY + BlurOffsetPx, right, drawY + BlurOffsetPx + rowH);
+                            ctx.DrawText(text, _answerFormat!, ghostDownRect, brush);
+                        }
+                        finally
+                        {
+                            brush.Opacity = savedOp;
+                        }
+                    }
+
+                    // Draw the primary text at the animated Y position + reveal opacity.
+                    ctx.DrawText(text, _answerFormat!, rect, brush);
+                }
+                finally
+                {
+                    // Always restore the brush opacity so subsequent draw passes are unaffected.
+                    brush.Opacity = prevOpacity;
+                }
+            }
+
             y += rowH;
         }
     }
