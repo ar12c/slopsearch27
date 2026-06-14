@@ -7,6 +7,7 @@ using Vortice.Direct3D;
 using Vortice.Direct3D11;
 using Vortice.DXGI;
 using Vortice.Mathematics;
+using Vortice.D3DCompiler;
 using D2D = Vortice.Direct2D1;
 using D2DEffects = Vortice.Direct2D1.Effects;
 
@@ -37,22 +38,66 @@ internal sealed class GlassRenderer : IDisposable
 
     private D2D.ID2D1Device? _d2dDevice;
     private D2D.ID2D1DeviceContext? _d2dContext;
-    private D2D.ID2D1Bitmap1? _targetBitmap;
+
+    // ---- Custom HLSL refraction pass (D3D11) ----------------------------------
+    // The blurred backdrop is produced in D2D into _blurTex, then a fullscreen-triangle
+    // pixel shader samples it (chromatic dispersion + edge lensing + specular) and writes
+    // the swapchain backbuffer RTV directly. D2D no longer touches the backbuffer.
+    private ID3D11DeviceContext? _d3dContext;
+    private ID3D11Texture2D? _cropTex;           // pill-sized desktop crop (RT|SRV)
+    private ID3D11Texture2D? _blurTex;           // blurred+saturated backdrop (RT|SRV)
+    private D2D.ID2D1Bitmap1? _cropTarget;       // D2D target wrapping _cropTex (effect source)
+    private D2D.ID2D1Bitmap1? _blurTarget;       // D2D target wrapping _blurTex (effect dest)
+    private ID3D11ShaderResourceView? _blurSrv;  // SRV over _blurTex (t0), cached
+    private ID3D11RenderTargetView? _backbufferRtv;
+    private ID3D11VertexShader? _vertexShader;
+    private ID3D11PixelShader? _pixelShader;
+    private ID3D11Buffer? _paramsBuffer;
+    private ID3D11SamplerState? _sampler;
+    private bool _shaderReady;
 
     // Live-capture pipeline (cached across frames for performance).
     private BackdropSource? _backdrop;
-    private D2D.ID2D1Bitmap1? _cropBitmap;       // pill-sized desktop crop (effect source)
     private D2DEffects.GaussianBlur? _blur;
     private D2DEffects.Saturation? _saturation;
-    private D2DEffects.DisplacementMap? _displacement; // optional edge lensing
-    private D2D.ID2D1Bitmap? _displacementMap;   // static normal-ish ramp near the rim
-    private D2D.ID2D1RoundedRectangleGeometry? _clipGeometry;
-    private D2D.ID2D1Layer? _clipLayer;
 
     private bool _drawnOnce;
     private long _presentCount;
 
-    private const bool EnableDisplacement = true;
+    // ---- Tunables (cbuffer Params; defaults per the Liquid Glass brief) -------
+    public float RimWidth = 16f;
+    public float DispStrength = 16f;
+    public float ChromaSpread = 0.30f;
+    public float SpecStrength = 0.8f;
+    public float Sheen = 0.18f;
+    public Vector2 LightDir = new(-0.6f, -0.8f);
+    public Vector3 TintTop = new(0.04f, 0.04f, 0.05f);
+    public float TintTopA = 0.55f;
+    public Vector3 TintBottom = new(0.20f, 0.20f, 0.22f);
+    public float TintBottomA = 0.12f;
+
+    /// <summary>
+    /// Mirrors the HLSL <c>cbuffer Params</c> exactly (16-byte register packing). Each
+    /// comment marks a float4 (16-byte) boundary so the layout stays verifiable by eye.
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RefractionParams
+    {
+        public Vector2 PillSize;   // row 0: .xy
+        public float CornerRadius; // row 0: .z
+        public float RimWidth;     // row 0: .w
+        public float DispStrength; // row 1: .x
+        public float ChromaSpread; // row 1: .y
+        public float SpecStrength; // row 1: .z
+        public float Sheen;        // row 1: .w
+        public Vector2 LightDir;   // row 2: .xy
+        public float _pad0;        // row 2: .z (LightDir is float2; pad to keep TintTop on its own float3 within row)
+        public float _pad1;        // row 2: .w
+        public Vector3 TintTop;    // row 3: .xyz
+        public float TintTopA;     // row 3: .w
+        public Vector3 TintBottom; // row 4: .xyz
+        public float TintBottomA;  // row 4: .w
+    }
 
     public ICompositionSurface Surface { get; private set; } = null!;
 
@@ -70,8 +115,11 @@ internal sealed class GlassRenderer : IDisposable
     public void Initialize(Compositor compositor)
     {
         CreateDeviceAndSwapChain();
-        CreateD2DTarget();
+        CreateD2DDevice();
+        CreateBackbufferRtv();
+        CreatePrivateTextures();
         CreateEffectGraph();
+        TryCreateShaderPass();
 
         _backdrop = new BackdropSource(_dxgiDevice!, _hwnd);
         try
@@ -99,6 +147,7 @@ internal sealed class GlassRenderer : IDisposable
         result.CheckError();
         Log("D3D11 hardware device created (BgraSupport).");
 
+        _d3dContext = _d3dDevice!.ImmediateContext;
         _dxgiDevice = _d3dDevice!.QueryInterface<IDXGIDevice>();
 
         using var adapter = _dxgiDevice.GetAdapter();
@@ -123,126 +172,145 @@ internal sealed class GlassRenderer : IDisposable
         Log($"Composition swapchain created {_width}x{_height} (B8G8R8A8 premultiplied, flip-sequential).");
     }
 
-    private void CreateD2DTarget()
+    private void CreateD2DDevice()
     {
         _d2dDevice = D2D.D2D1.D2D1CreateDevice(_dxgiDevice!, null);
         _d2dContext = _d2dDevice.CreateDeviceContext(D2D.DeviceContextOptions.None);
-
-        using var backBuffer = _swapChain!.GetBuffer<IDXGISurface>(0);
-
-        var bmpProps = new D2D.BitmapProperties1
-        {
-            PixelFormat = new Vortice.DCommon.PixelFormat(Format.B8G8R8A8_UNorm, Vortice.DCommon.AlphaMode.Premultiplied),
-            DpiX = 96f,
-            DpiY = 96f,
-            BitmapOptions = D2D.BitmapOptions.Target | D2D.BitmapOptions.CannotDraw,
-        };
-
-        _targetBitmap = _d2dContext.CreateBitmapFromDxgiSurface(backBuffer, bmpProps);
-        _d2dContext.Target = _targetBitmap;
-        Log("Direct2D device context bound to swapchain backbuffer bitmap (Target|CannotDraw).");
+        Log("Direct2D device + context created (no swapchain target; D2D renders into _blurTex only).");
     }
 
-    private void CreateEffectGraph()
+    /// <summary>
+    /// The final composite is written by the custom pixel shader straight into the
+    /// swapchain backbuffer's RTV — D2D no longer draws here.
+    /// </summary>
+    private void CreateBackbufferRtv()
     {
-        var ctx = _d2dContext!;
+        using var backBuffer = _swapChain!.GetBuffer<ID3D11Texture2D>(0);
+        _backbufferRtv = _d3dDevice!.CreateRenderTargetView(backBuffer);
+        Log("Backbuffer ID3D11RenderTargetView created for the shader pass.");
+    }
 
-        // Pill-sized intermediate that the desktop crop is drawn into; this is the source
-        // bitmap of the effect chain (must be a render target we can DrawBitmap into).
-        var cropProps = new D2D.BitmapProperties1
+    /// <summary>
+    /// Two private pill-sized textures, both RenderTarget|ShaderResource so D2D can draw
+    /// into them and the shader can sample them: _cropTex (raw desktop crop) and _blurTex
+    /// (the blurred/saturated backdrop the refraction shader samples at t0).
+    /// </summary>
+    private void CreatePrivateTextures()
+    {
+        var texDesc = new Texture2DDescription
+        {
+            Width = (uint)_width,
+            Height = (uint)_height,
+            MipLevels = 1,
+            ArraySize = 1,
+            Format = Format.B8G8R8A8_UNorm,
+            SampleDescription = new SampleDescription(1, 0),
+            Usage = ResourceUsage.Default,
+            BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource,
+            CPUAccessFlags = CpuAccessFlags.None,
+            MiscFlags = ResourceOptionFlags.None,
+        };
+        _cropTex = _d3dDevice!.CreateTexture2D(texDesc);
+        _blurTex = _d3dDevice!.CreateTexture2D(texDesc);
+
+        // Cache the SRV over _blurTex (stable for the renderer's lifetime).
+        _blurSrv = _d3dDevice!.CreateShaderResourceView(_blurTex);
+
+        // Wrap both textures as D2D target bitmaps so the effect chain can read _cropTex
+        // and write its output into _blurTex.
+        var bmpProps = new D2D.BitmapProperties1
         {
             PixelFormat = new Vortice.DCommon.PixelFormat(Format.B8G8R8A8_UNorm, Vortice.DCommon.AlphaMode.Premultiplied),
             DpiX = 96f,
             DpiY = 96f,
             BitmapOptions = D2D.BitmapOptions.Target,
         };
-        _cropBitmap = ctx.CreateBitmap(new Vortice.Mathematics.SizeI(_width, _height), IntPtr.Zero, 0, cropProps);
+        using (var cropSurf = _cropTex.QueryInterface<IDXGISurface>())
+            _cropTarget = _d2dContext!.CreateBitmapFromDxgiSurface(cropSurf, bmpProps);
+        using (var blurSurf = _blurTex.QueryInterface<IDXGISurface>())
+            _blurTarget = _d2dContext!.CreateBitmapFromDxgiSurface(blurSurf, bmpProps);
 
-        _blur = new D2DEffects.GaussianBlur(ctx) { StandardDeviation = 14f };
+        Log($"_cropTex/_blurTex created {_width}x{_height} (RT|SRV, B8G8R8A8); blur SRV cached.");
+    }
+
+    private void CreateEffectGraph()
+    {
+        var ctx = _d2dContext!;
+
+        _blur = new D2DEffects.GaussianBlur(ctx) { StandardDeviation = 12f };
         _saturation = new D2DEffects.Saturation(ctx) { Value = 1.4f };
 
-        // chain: cropBitmap -> blur -> saturation -> (displacement) -> draw
-        _blur.SetInput(0, _cropBitmap, true);
+        // chain: _cropTarget -> blur -> saturation -> (drawn into _blurTex)
+        _blur.SetInput(0, _cropTarget, true);
         _saturation.SetInput(0, _blur.Output, true);
 
-        if (EnableDisplacement)
-        {
-            _displacementMap = CreateEdgeDisplacementMap(ctx, _width, _height);
-            _displacement = new D2DEffects.DisplacementMap(ctx)
-            {
-                Scale = 14f,
-                XChannelSelect = D2D.ChannelSelector.R,
-                YChannelSelect = D2D.ChannelSelector.G,
-            };
-            _displacement.SetInput(0, _saturation.Output, true); // image to displace
-            _displacement.SetInput(1, _displacementMap, true);   // displacement field
-        }
-
-        // Rounded-rect clip geometry + layer, reused each frame.
-        float radius = MathF.Min(28f, _height / 2f);
-        var rrect = new D2D.RoundedRectangle(new Vortice.RawRectF(0f, 0f, _width, _height), radius, radius);
-        _clipGeometry = ctx.Factory.CreateRoundedRectangleGeometry(rrect);
-        _clipLayer = ctx.CreateLayer(null);
-
-        Log($"Effect graph built (blur σ=14, saturation 1.4{(EnableDisplacement ? ", displacement scale 14" : "")}).");
+        Log("Effect graph built (blur σ=12, saturation 1.4; output -> _blurTex).");
     }
 
     /// <summary>
-    /// Generates a small displacement field: neutral (no shift) in the interior, ramping
-    /// near the rounded rim to push samples inward (R encodes X shift, G encodes Y shift,
-    /// 128 == zero). Produces the lens-like bending of the desktop at the glass edge.
+    /// Compiles the embedded HLSL (vs_5_0 + ps_5_0) at runtime and builds the shader,
+    /// constant buffer, and linear-clamp sampler. On compile failure, logs the error blob
+    /// and leaves <see cref="_shaderReady"/> false so <see cref="RenderFrame"/> stays on
+    /// the legacy D2D composite path instead of crashing.
     /// </summary>
-    private static D2D.ID2D1Bitmap CreateEdgeDisplacementMap(D2D.ID2D1DeviceContext ctx, int w, int h)
+    private void TryCreateShaderPass()
     {
-        const int rim = 14;
-        var pixels = new byte[w * h * 4]; // BGRA premultiplied; here treated as raw channels
-        float radius = MathF.Min(28f, h / 2f);
-
-        for (int y = 0; y < h; y++)
-        {
-            for (int x = 0; x < w; x++)
-            {
-                // Distance to the nearest edge of the rounded rect (approx via axis distances).
-                float dx = MathF.Min(x, w - 1 - x);
-                float dy = MathF.Min(y, h - 1 - y);
-                float edge = MathF.Min(dx, dy);
-
-                float shiftX = 0f, shiftY = 0f;
-                if (edge < rim)
-                {
-                    float t = (rim - edge) / rim; // 0 interior -> 1 at the rim
-                    // Push inward: if near left edge shift +x, near right shift -x, etc.
-                    if (dx < dy)
-                        shiftX = (x < w / 2 ? 1f : -1f) * t;
-                    else
-                        shiftY = (y < h / 2 ? 1f : -1f) * t;
-                }
-
-                int i = (y * w + x) * 4;
-                // DisplacementMap reads selected channels as signed around 0.5 (128).
-                pixels[i + 0] = (byte)Math.Clamp(128 + (int)(shiftX * 127f), 0, 255); // B (unused select)
-                pixels[i + 1] = (byte)Math.Clamp(128 + (int)(shiftY * 127f), 0, 255); // G -> Y
-                pixels[i + 2] = (byte)Math.Clamp(128 + (int)(shiftX * 127f), 0, 255); // R -> X
-                pixels[i + 3] = 255;                                                  // A
-            }
-        }
-
-        var props = new D2D.BitmapProperties1
-        {
-            PixelFormat = new Vortice.DCommon.PixelFormat(Format.B8G8R8A8_UNorm, Vortice.DCommon.AlphaMode.Ignore),
-            DpiX = 96f,
-            DpiY = 96f,
-            BitmapOptions = D2D.BitmapOptions.None,
-        };
-        var size = new Vortice.Mathematics.SizeI(w, h);
-        var handle = GCHandle.Alloc(pixels, GCHandleType.Pinned);
         try
         {
-            return ctx.CreateBitmap(size, handle.AddrOfPinnedObject(), (uint)(w * 4), props);
+            Compiler.Compile(RefractionShader.Hlsl, "VS", "RefractionShader.hlsl", "vs_5_0",
+                out Blob vsBlob, out Blob vsErr);
+            if (vsBlob is null)
+            {
+                Log($"VS compile FAILED: {vsErr?.AsString()}");
+                vsErr?.Dispose();
+                return;
+            }
+            vsErr?.Dispose();
+
+            Compiler.Compile(RefractionShader.Hlsl, "PS", "RefractionShader.hlsl", "ps_5_0",
+                out Blob psBlob, out Blob psErr);
+            if (psBlob is null)
+            {
+                Log($"PS compile FAILED: {psErr?.AsString()}");
+                psErr?.Dispose();
+                vsBlob.Dispose();
+                return;
+            }
+            psErr?.Dispose();
+
+            _vertexShader = _d3dDevice!.CreateVertexShader(vsBlob.AsBytes());
+            _pixelShader = _d3dDevice!.CreatePixelShader(psBlob.AsBytes());
+            vsBlob.Dispose();
+            psBlob.Dispose();
+
+            // Dynamic constant buffer, updated each frame (80 bytes -> multiple of 16).
+            int cbSize = Marshal.SizeOf<RefractionParams>();
+            _paramsBuffer = _d3dDevice!.CreateBuffer(new BufferDescription
+            {
+                ByteWidth = (uint)cbSize,
+                Usage = ResourceUsage.Dynamic,
+                BindFlags = BindFlags.ConstantBuffer,
+                CPUAccessFlags = CpuAccessFlags.Write,
+            });
+
+            _sampler = _d3dDevice!.CreateSamplerState(new SamplerDescription
+            {
+                Filter = Filter.MinMagMipLinear,
+                AddressU = TextureAddressMode.Clamp,
+                AddressV = TextureAddressMode.Clamp,
+                AddressW = TextureAddressMode.Clamp,
+                ComparisonFunc = ComparisonFunction.Never,
+                MinLOD = 0f,
+                MaxLOD = float.MaxValue,
+            });
+
+            _shaderReady = true;
+            Log($"HLSL refraction shaders compiled OK (vs_5_0/ps_5_0); cbuffer {cbSize}B, linear-clamp sampler ready.");
         }
-        finally
+        catch (Exception ex)
         {
-            handle.Free();
+            _shaderReady = false;
+            Log($"Shader pass setup threw ({ex.Message}); falling back to legacy D2D composite.");
         }
     }
 
@@ -279,124 +347,184 @@ internal sealed class GlassRenderer : IDisposable
 
     private void DrawLiveGlass(ID3D11Texture2D capturedTexture)
     {
+        // 1. Crop the pill region out of the full-monitor capture into _cropTex via a GPU
+        //    copy. This guarantees _cropTex is SRV/RT-able regardless of the WGC frame's
+        //    bind flags, and avoids wrapping the capture as a D2D bitmap.
+        Box srcBox = ComputeSourceBox(capturedTexture);
+        _d3dContext!.CopySubresourceRegion(_cropTex!, 0, 0, 0, 0, capturedTexture, 0, srcBox);
+
+        // 2. Blur + saturation (D2D) from _cropTex -> _blurTex.
         var ctx = _d2dContext!;
-
-        // Wrap the captured monitor texture as a read-only D2D bitmap.
-        using var dxgiSurface = capturedTexture.QueryInterface<IDXGISurface>();
-        var srcProps = new D2D.BitmapProperties1
-        {
-            PixelFormat = new Vortice.DCommon.PixelFormat(Format.B8G8R8A8_UNorm, Vortice.DCommon.AlphaMode.Premultiplied),
-            DpiX = 96f,
-            DpiY = 96f,
-            BitmapOptions = D2D.BitmapOptions.None,
-        };
-        using var desktopBitmap = ctx.CreateBitmapFromDxgiSurface(dxgiSurface, srcProps);
-
-        // Compute the monitor-local rect of the pill (physical pixels).
-        var src = ComputeSourceRect();
-
-        // Draw the cropped desktop region into the pill-sized intermediate.
-        var prevTarget = ctx.Target;
-        ctx.Target = _cropBitmap;
+        ctx.Target = _blurTarget;
         ctx.BeginDraw();
         ctx.Clear(new Color4(0f, 0f, 0f, 0f));
-        var destRect = new Vortice.RawRectF(0f, 0f, _width, _height);
-        ctx.DrawBitmap(desktopBitmap, destRect, 1.0f, D2D.InterpolationMode.Linear, src, Matrix4x4.Identity);
+        ctx.DrawImage(_saturation!.Output, D2D.InterpolationMode.Linear, D2D.CompositeMode.SourceCopy);
         ctx.EndDraw();
-        ctx.Target = prevTarget;
+        ctx.Target = null;
 
-        // Composite the final pill into the swapchain backbuffer.
-        ctx.Target = _targetBitmap;
-        ctx.BeginDraw();
-        ctx.Clear(new Color4(0f, 0f, 0f, 0f));
-
-        var layerParams = new D2D.LayerParameters1
-        {
-            ContentBounds = new Vortice.RawRectF(0f, 0f, _width, _height),
-            GeometricMask = _clipGeometry,
-            MaskAntialiasMode = D2D.AntialiasMode.PerPrimitive,
-            MaskTransform = Matrix3x2.Identity,
-            Opacity = 1.0f,
-            OpacityBrush = null,
-            LayerOptions = D2D.LayerOptions1.None,
-        };
-        ctx.PushLayer(layerParams, _clipLayer);
-
-        // Refracted desktop fills the pill.
-        D2D.ID2D1Image refracted = EnableDisplacement && _displacement is not null
-            ? _displacement.Output
-            : _saturation!.Output;
-        ctx.DrawImage(refracted, D2D.InterpolationMode.Linear, D2D.CompositeMode.SourceOver);
-
-        // Dark glass tint OVER the live desktop.
-        DrawTintAndRim(ctx);
-
-        ctx.PopLayer();
-        ctx.EndDraw();
+        // 3. Custom refraction pass writes the swapchain backbuffer directly.
+        if (_shaderReady)
+            RunShaderPass();
+        else
+            DrawLegacyComposite(); // shader compile failed -> safe D2D fallback
 
         _drawnOnce = true;
     }
 
     /// <summary>
-    /// The pill's rectangle in the monitor's physical pixel space, used to crop the
-    /// captured full-monitor texture so the refraction lines up with what's behind it.
+    /// Binds _blurTex (t0) + linear-clamp sampler (s0), updates the cbuffer, and draws a
+    /// fullscreen triangle into the backbuffer RTV. The PS does displacement, chromatic
+    /// dispersion, specular, and tint, writing premultiplied output for the composition
+    /// surface.
     /// </summary>
-    private Vortice.RawRectF ComputeSourceRect()
+    private void RunShaderPass()
     {
-        if (!Win32.GetWindowRect(_hwnd, out Win32.RECT wr))
-            return new Vortice.RawRectF(0f, 0f, _width, _height);
+        var ctx = _d3dContext!;
+        var rtv = _backbufferRtv!;
+        var srv = _blurSrv!;
 
-        IntPtr hmon = Win32.MonitorFromWindow(_hwnd, Win32.MONITOR_DEFAULTTONEAREST);
-        var mi = new Win32.MONITORINFO { cbSize = (uint)Marshal.SizeOf<Win32.MONITORINFO>() };
-        int originX = 0, originY = 0;
-        if (Win32.GetMonitorInfo(hmon, ref mi))
+        UpdateParamsBuffer();
+
+        ctx.OMSetRenderTargets(rtv);
+        ctx.RSSetViewport(0f, 0f, _width, _height);
+
+        ctx.VSSetShader(_vertexShader);
+        ctx.PSSetShader(_pixelShader);
+        ctx.PSSetShaderResource(0, srv);
+        ctx.PSSetSampler(0, _sampler);
+        ctx.PSSetConstantBuffer(0, _paramsBuffer);
+
+        ctx.IASetInputLayout(null);
+        ctx.IASetPrimitiveTopology(PrimitiveTopology.TriangleList);
+        ctx.Draw(3, 0);
+
+        // Unbind the SRV so it is not still bound as input when D2D reuses _blurTex next
+        // frame as a render target (avoids a read/write hazard warning).
+        ID3D11ShaderResourceView? nullSrv = null;
+        ctx.PSSetShaderResource(0, nullSrv!);
+        ctx.OMSetRenderTargets(Array.Empty<ID3D11RenderTargetView>(), null);
+    }
+
+    private void UpdateParamsBuffer()
+    {
+        var p = new RefractionParams
         {
-            originX = mi.rcMonitor.Left;
-            originY = mi.rcMonitor.Top;
+            PillSize = new Vector2(_width, _height),
+            CornerRadius = MathF.Min(28f, _height / 2f),
+            RimWidth = RimWidth,
+            DispStrength = DispStrength,
+            ChromaSpread = ChromaSpread,
+            SpecStrength = SpecStrength,
+            Sheen = Sheen,
+            LightDir = Vector2.Normalize(LightDir),
+            TintTop = TintTop,
+            TintTopA = TintTopA,
+            TintBottom = TintBottom,
+            TintBottomA = TintBottomA,
+        };
+
+        var mapped = _d3dContext!.Map(_paramsBuffer!, MapMode.WriteDiscard, Vortice.Direct3D11.MapFlags.None);
+        unsafe
+        {
+            *(RefractionParams*)mapped.DataPointer = p;
+        }
+        _d3dContext!.Unmap(_paramsBuffer!, 0);
+    }
+
+    /// <summary>
+    /// The pill's source region inside the captured full-monitor texture, clamped to the
+    /// texture so the GPU copy never reads out of bounds.
+    /// </summary>
+    private Box ComputeSourceBox(ID3D11Texture2D captured)
+    {
+        var desc = captured.Description;
+        int monW = (int)desc.Width;
+        int monH = (int)desc.Height;
+
+        int left = 0, top = 0;
+        if (Win32.GetWindowRect(_hwnd, out Win32.RECT wr))
+        {
+            IntPtr hmon = Win32.MonitorFromWindow(_hwnd, Win32.MONITOR_DEFAULTTONEAREST);
+            var mi = new Win32.MONITORINFO { cbSize = (uint)Marshal.SizeOf<Win32.MONITORINFO>() };
+            int originX = 0, originY = 0;
+            if (Win32.GetMonitorInfo(hmon, ref mi))
+            {
+                originX = mi.rcMonitor.Left;
+                originY = mi.rcMonitor.Top;
+            }
+            left = wr.Left - originX;
+            top = wr.Top - originY;
         }
 
-        float left = wr.Left - originX;
-        float top = wr.Top - originY;
-        return new Vortice.RawRectF(left, top, left + _width, top + _height);
+        // Clamp so [left, left+_width) x [top, top+_height) stays inside the monitor texture.
+        left = Math.Clamp(left, 0, Math.Max(0, monW - _width));
+        top = Math.Clamp(top, 0, Math.Max(0, monH - _height));
+        int right = Math.Min(monW, left + _width);
+        int bottom = Math.Min(monH, top + _height);
+        return new Box(left, top, 0, right, bottom, 1);
     }
 
     private void DrawStaticFallback()
     {
+        // No live frame yet: clear _blurTex to the dark glass color so the shader (or the
+        // legacy path) still produces a non-empty pill.
         var ctx = _d2dContext!;
-        ctx.Target = _targetBitmap;
+        ctx.Target = _blurTarget;
+        ctx.BeginDraw();
+        ctx.Clear(new Color4(0.06f, 0.06f, 0.07f, 1f));
+        ctx.EndDraw();
+        ctx.Target = null;
+
+        if (_shaderReady)
+            RunShaderPass();
+        else
+            DrawLegacyComposite();
+    }
+
+    /// <summary>
+    /// Fallback composite used only when the HLSL shaders fail to compile: draws the
+    /// blurred backdrop + a dark-top tint into the backbuffer via D2D (no chromatic
+    /// dispersion / specular bead). Keeps the overlay functional rather than crashing.
+    /// </summary>
+    private void DrawLegacyComposite()
+    {
+        using var backBuffer = _swapChain!.GetBuffer<IDXGISurface>(0);
+        var bmpProps = new D2D.BitmapProperties1
+        {
+            PixelFormat = new Vortice.DCommon.PixelFormat(Format.B8G8R8A8_UNorm, Vortice.DCommon.AlphaMode.Premultiplied),
+            DpiX = 96f,
+            DpiY = 96f,
+            BitmapOptions = D2D.BitmapOptions.Target | D2D.BitmapOptions.CannotDraw,
+        };
+        using var target = _d2dContext!.CreateBitmapFromDxgiSurface(backBuffer, bmpProps);
+
+        var ctx = _d2dContext!;
+        float w = _width, h = _height;
+        float radius = MathF.Min(28f, h / 2f);
+        var rounded = new D2D.RoundedRectangle(new Vortice.RawRectF(0f, 0f, w, h), radius, radius);
+        using var clipGeo = ctx.Factory.CreateRoundedRectangleGeometry(rounded);
+        using var clipLayer = ctx.CreateLayer(null);
+
+        ctx.Target = target;
         ctx.BeginDraw();
         ctx.Clear(new Color4(0f, 0f, 0f, 0f));
-
         ctx.PushLayer(new D2D.LayerParameters1
         {
-            ContentBounds = new Vortice.RawRectF(0f, 0f, _width, _height),
-            GeometricMask = _clipGeometry,
+            ContentBounds = new Vortice.RawRectF(0f, 0f, w, h),
+            GeometricMask = clipGeo,
             MaskAntialiasMode = D2D.AntialiasMode.PerPrimitive,
             MaskTransform = Matrix3x2.Identity,
             Opacity = 1.0f,
             LayerOptions = D2D.LayerOptions1.None,
-        }, _clipLayer);
+        }, clipLayer);
 
-        DrawTintAndRim(ctx);
-
-        ctx.PopLayer();
-        ctx.EndDraw();
-    }
-
-    /// <summary>Dark-top → translucent-bottom glass tint plus the top specular rim line.</summary>
-    private void DrawTintAndRim(D2D.ID2D1DeviceContext ctx)
-    {
-        float w = _width;
-        float h = _height;
-        float radius = MathF.Min(28f, h / 2f);
-        var rounded = new D2D.RoundedRectangle(new Vortice.RawRectF(0f, 0f, w, h), radius, radius);
+        ctx.DrawImage(_saturation!.Output, D2D.InterpolationMode.Linear, D2D.CompositeMode.SourceOver);
 
         var stops = new[]
         {
-            new D2D.GradientStop { Position = 0.0f, Color = new Color4(0.04f, 0.04f, 0.05f, 0.92f) },
-            new D2D.GradientStop { Position = 1.0f, Color = new Color4(0.20f, 0.20f, 0.22f, 0.28f) },
+            new D2D.GradientStop { Position = 0.0f, Color = new Color4(TintTop.X, TintTop.Y, TintTop.Z, 0.92f) },
+            new D2D.GradientStop { Position = 1.0f, Color = new Color4(TintBottom.X, TintBottom.Y, TintBottom.Z, 0.28f) },
         };
-
         using var stopCollection = ctx.CreateGradientStopCollection(stops);
         using var fillBrush = ctx.CreateLinearGradientBrush(
             new D2D.LinearGradientBrushProperties
@@ -407,8 +535,9 @@ internal sealed class GlassRenderer : IDisposable
             stopCollection);
         ctx.FillRoundedRectangle(rounded, fillBrush);
 
-        using var highlight = ctx.CreateSolidColorBrush(new Color4(1f, 1f, 1f, 0.5f));
-        ctx.DrawLine(new Vector2(radius, 0.75f), new Vector2(w - radius, 0.75f), highlight, 1.0f);
+        ctx.PopLayer();
+        ctx.EndDraw();
+        ctx.Target = null;
     }
 
     private void Present()
@@ -435,14 +564,19 @@ internal sealed class GlassRenderer : IDisposable
     public void Dispose()
     {
         _backdrop?.Dispose();
-        _displacement?.Dispose();
-        _displacementMap?.Dispose();
         _saturation?.Dispose();
         _blur?.Dispose();
-        _cropBitmap?.Dispose();
-        _clipLayer?.Dispose();
-        _clipGeometry?.Dispose();
-        _targetBitmap?.Dispose();
+        _sampler?.Dispose();
+        _paramsBuffer?.Dispose();
+        _pixelShader?.Dispose();
+        _vertexShader?.Dispose();
+        _backbufferRtv?.Dispose();
+        _blurSrv?.Dispose();
+        _cropTarget?.Dispose();
+        _blurTarget?.Dispose();
+        _cropTex?.Dispose();
+        _blurTex?.Dispose();
+        _d3dContext?.Dispose();
         _d2dContext?.Dispose();
         _d2dDevice?.Dispose();
         _swapChain?.Dispose();
