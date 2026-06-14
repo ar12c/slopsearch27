@@ -105,6 +105,12 @@ internal sealed class GlassRenderer : IDisposable
     private bool _drawnOnce;
     private long _presentCount;
 
+    // ---- Task 5: spinner clock -----------------------------------------------
+    // Started once at construction; never reset. Each frame we read Elapsed.TotalSeconds
+    // and compute angle = seconds * 514° mod 360°, matching the CSS reference (360°/0.7s).
+    // Using a Stopwatch field avoids any per-frame allocation.
+    private readonly Stopwatch _spinClock = Stopwatch.StartNew();
+
     // ---- Tunables (cbuffer Params; defaults per the Liquid Glass brief) -------
     public float CornerRadiusMax = 9999f; // no cap; corner radius is always height/2 -> full capsule
     public float CornerN = 2.0f;          // 2 = true circular corners -> capsule (circle + rectangle)
@@ -732,6 +738,28 @@ internal sealed class GlassRenderer : IDisposable
         int pillH = (int)MathF.Round(_pillHeightPx > 0 ? _pillHeightPx : _height);
         _overlay.Draw(_d2dContext!, pillW, pillH, _queryText, _caretIndex, _pillLeftPx, _pillTopPx);
         _overlay.DrawAnswerRows(_d2dContext!, pillW, pillH, _answerRows, _pillLeftPx, _rowsTopPx);
+
+        // Task 5 — "Looking into it…" spinner + label, centered on the card, crossfading out.
+        // Only draw while the looking/morph phase is active AND the crossfade is not yet complete.
+        // Card center in TARGET px (top-left origin):
+        //   _cCard is in shader basis (origin = RT center, y-down), so add half the render-target size.
+        if (InLookingPhase && LookToAnswer < 1f)
+        {
+            float cardCenterXpx = _cCard.X + _width  * 0.5f;
+            float cardCenterYpx = _cCard.Y + _height * 0.5f;
+
+            // lookAlpha: 1 while fully "looking", eases to 0 as the morph completes.
+            float lookAlpha = 1f - Math.Clamp(LookToAnswer, 0f, 1f);
+
+            // Spinner angle: 514°/s (= 360° / 0.7 s, matching the CSS reference).
+            // Stopwatch.Elapsed is allocation-free; no heap pressure per frame.
+            float spinnerAngleDeg = (float)(_spinClock.Elapsed.TotalSeconds * 514.0 % 360.0);
+
+            _overlay.DrawLookingContent(
+                _d2dContext!, cardCenterXpx, cardCenterYpx,
+                lookAlpha, spinnerAngleDeg, pillH);
+        }
+
         _d2dContext!.EndDraw();
         _d2dContext!.Target = null;
     }

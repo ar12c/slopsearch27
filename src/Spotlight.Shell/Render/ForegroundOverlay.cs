@@ -56,6 +56,18 @@ internal sealed class ForegroundOverlay : IDisposable
     private D2D.ID2D1SolidColorBrush? _errorBrush;     // red-ish error rows
     private D2D.ID2D1SolidColorBrush? _citationBrush;  // dimmed citation chips
 
+    // ---- Task 5: "Looking into it…" spinner + label (crossfades out as LookToAnswer→1) -----
+    // Spinner: ~15px diameter ring, 2px stroke.
+    //   Track  — faint full circle: rgba(255,255,255,.25)
+    //   Arc    — bright leading arc (~110°): #fff
+    // Label:  ~14.5px Segoe UI, rgba(255,255,255,.86), single line, no wrap.
+    // All sizes are tunable — they are expressed as pill-height fractions so they scale
+    // with the looking pill, which is smaller than the answer card.
+    private IDWriteTextFormat? _lookingFormat;          // "Looking into it…" label
+    private D2D.ID2D1SolidColorBrush? _spinnerTrackBrush; // faint full-ring track
+    private D2D.ID2D1SolidColorBrush? _spinnerArcBrush;   // bright leading arc
+    private D2D.ID2D1SolidColorBrush? _lookingLabelBrush; // label text
+
     private bool _initialized;
 
     /// <summary>
@@ -114,6 +126,12 @@ internal sealed class ForegroundOverlay : IDisposable
         _answerBrush = ctx.CreateSolidColorBrush(new Color4(0.93f, 0.93f, 0.95f, 1.0f));
         _errorBrush = ctx.CreateSolidColorBrush(new Color4(1.0f, 0.45f, 0.42f, 1.0f));
         _citationBrush = ctx.CreateSolidColorBrush(new Color4(0.66f, 0.68f, 0.74f, 1.0f));
+
+        // Task 5 — "Looking into it…" spinner brushes (opacity tuned per-draw from lookAlpha).
+        // Track: white at 25% opacity. Arc: full white (opacity applied per-draw). Label: white at 86%.
+        _spinnerTrackBrush  = ctx.CreateSolidColorBrush(new Color4(1.0f, 1.0f, 1.0f, 0.25f));
+        _spinnerArcBrush    = ctx.CreateSolidColorBrush(new Color4(1.0f, 1.0f, 1.0f, 1.0f));
+        _lookingLabelBrush  = ctx.CreateSolidColorBrush(new Color4(1.0f, 1.0f, 1.0f, 0.86f));
 
         _initialized = true;
     }
@@ -177,6 +195,21 @@ internal sealed class ForegroundOverlay : IDisposable
         _answerFormat.TextAlignment = TextAlignment.Leading;
         _answerFormat.ParagraphAlignment = ParagraphAlignment.Near;
         _answerFormat.WordWrapping = WordWrapping.NoWrap;
+
+        // Task 5 — "Looking into it…" label format.
+        // ~14.5px at a 60px pill height (height * 0.242). Tune the coefficient for visual weight.
+        // Single line, horizontally/vertically centred — the layout rect is sized to the label.
+        _lookingFormat?.Dispose();
+        float lookingSize = height * 0.242f; // ≈14.5px at h=60  (tunable)
+        _lookingFormat = _dwriteFactory!.CreateTextFormat(
+            "Segoe UI",
+            FontWeight.Normal,
+            FontStyle.Normal,
+            FontStretch.Normal,
+            lookingSize);
+        _lookingFormat.TextAlignment = TextAlignment.Leading;
+        _lookingFormat.ParagraphAlignment = ParagraphAlignment.Center;
+        _lookingFormat.WordWrapping = WordWrapping.NoWrap;
 
         _builtForHeight = height;
     }
@@ -372,6 +405,129 @@ internal sealed class ForegroundOverlay : IDisposable
     }
 
     /// <summary>
+    /// Draws the "Looking into it…" content (circular spinner + label) centered over the
+    /// looking pill, fading out as <paramref name="lookAlpha"/> falls toward zero.
+    ///
+    /// <para>Coordinate basis: all parameters are in TARGET pixels (top-left origin). The
+    /// card center passed from GlassRenderer is derived from <c>_cCard + _width/2, _height/2</c>
+    /// (shader-basis → target-px conversion done by the caller).</para>
+    ///
+    /// <para>The spinner is a full-ring track (faint) plus a bright leading arc (~110°) that
+    /// rotates at ≈514°/s to match the CSS reference (360° / 0.7s). Sizes are expressed as
+    /// fractions of the pill height so the content scales with the looking pill.</para>
+    /// </summary>
+    /// <param name="ctx">Active D2D device context (inside BeginDraw).</param>
+    /// <param name="cardCenterXpx">Horizontal center of the card/pill in target px.</param>
+    /// <param name="cardCenterYpx">Vertical center of the card/pill in target px.</param>
+    /// <param name="lookAlpha">Crossfade alpha: 1 = fully visible, 0 = fully gone. Skip if ≤ 0.</param>
+    /// <param name="spinnerAngleDeg">Current rotation angle of the leading arc (0–360°, driven by a Stopwatch).</param>
+    /// <param name="pillHeight">Pill height in physical px — used to size the spinner and label.</param>
+    public void DrawLookingContent(
+        D2D.ID2D1DeviceContext ctx,
+        float cardCenterXpx, float cardCenterYpx,
+        float lookAlpha, float spinnerAngleDeg,
+        int pillHeight)
+    {
+        if (!_initialized) return;
+        if (lookAlpha <= 0f) return;
+        EnsureFormats(pillHeight);
+        if (_lookingFormat is null) return;
+
+        // ---- Size constants (all tunable by adjusting the coefficients) --------
+        // Spinner radius: ~7.5px at h=60. Stroke 2px, so outer radius = 7.5, inner = 5.5.
+        float spinR   = pillHeight * 0.125f;  // ≈7.5px at h=60  (tunable)
+        float stroke  = 2f;                   // ring stroke width (px)  (tunable)
+        float gap     = 9f;                   // gap between spinner right-edge and label left (px) (tunable)
+
+        // ---- Measure the label so we can center the {spinner + gap + label} group ----
+        const string LabelText = "Looking into it…"; // "Looking into it…"
+        float maxLabelW = 400f; // generous layout width — we only need the measured width
+        float labelH    = pillHeight * 0.38f; // layout rect height (≈ pill height, for v-centering)
+
+        float labelW;
+        using (var layout = _dwriteFactory!.CreateTextLayout(LabelText, _lookingFormat, maxLabelW, labelH))
+        {
+            var metrics = layout.Metrics;
+            labelW = metrics.WidthIncludingTrailingWhitespace;
+        }
+
+        // Total group width: spinner diameter + gap + label.
+        float spinDiam  = spinR * 2f;
+        float groupW    = spinDiam + gap + labelW;
+
+        // Group left edge, so the group is horizontally centered on cardCenterXpx.
+        float groupLeft = cardCenterXpx - groupW * 0.5f;
+
+        // Spinner center.
+        float spinCx = groupLeft + spinR;
+        float spinCy = cardCenterYpx;
+
+        // Label rect: left-aligned, vertically centered.
+        float labelLeft = groupLeft + spinDiam + gap;
+        float labelTop  = cardCenterYpx - labelH * 0.5f;
+
+        // ---- Apply lookAlpha to brushes (set Opacity; reset after draw) --------
+        // We multiply into the base alpha of each brush so the track stays at 25%
+        // and the label at 86% — both fade proportionally.
+        float prevTrackOp  = _spinnerTrackBrush!.Opacity;
+        float prevArcOp    = _spinnerArcBrush!.Opacity;
+        float prevLabelOp  = _lookingLabelBrush!.Opacity;
+
+        _spinnerTrackBrush.Opacity  = 0.25f * lookAlpha;
+        _spinnerArcBrush.Opacity    = 1.00f * lookAlpha;
+        _lookingLabelBrush.Opacity  = 0.86f * lookAlpha;
+
+        try
+        {
+            // ---- Spinner: faint full-circle track --------------------------------
+            var trackEllipse = new D2D.Ellipse(new System.Numerics.Vector2(spinCx, spinCy), spinR, spinR);
+            ctx.DrawEllipse(trackEllipse, _spinnerTrackBrush, stroke);
+
+            // ---- Spinner: bright leading arc (~110° sweep) ----------------------
+            // We build the arc as a path geometry each frame (same pattern as DrawMicGeometry).
+            // The arc starts at spinnerAngleDeg and sweeps 110° clockwise.
+            const float SweepDeg = 110f; // leading arc sweep angle (tunable)
+            float startRad = MathF.PI / 180f * spinnerAngleDeg;
+            float endRad   = MathF.PI / 180f * (spinnerAngleDeg + SweepDeg);
+
+            float startX = spinCx + spinR * MathF.Cos(startRad);
+            float startY = spinCy + spinR * MathF.Sin(startRad);
+            float endX   = spinCx + spinR * MathF.Cos(endRad);
+            float endY   = spinCy + spinR * MathF.Sin(endRad);
+
+            using (var arcPath = ctx.Factory.CreatePathGeometry())
+            {
+                using (var sink = arcPath.Open())
+                {
+                    sink.BeginFigure(new System.Numerics.Vector2(startX, startY), D2D.FigureBegin.Hollow);
+                    sink.AddArc(new D2D.ArcSegment
+                    {
+                        Point         = new System.Numerics.Vector2(endX, endY),
+                        Size          = new Vortice.Mathematics.Size(spinR, spinR),
+                        RotationAngle = 0f,
+                        SweepDirection = D2D.SweepDirection.Clockwise,
+                        ArcSize       = D2D.ArcSize.Small, // 110° < 180° → always Small
+                    });
+                    sink.EndFigure(D2D.FigureEnd.Open);
+                    sink.Close();
+                }
+                ctx.DrawGeometry(arcPath, _spinnerArcBrush, stroke);
+            }
+
+            // ---- Label: "Looking into it…" --------------------------------------
+            var labelRect = new Vortice.RawRectF(labelLeft, labelTop, labelLeft + labelW + 2f, labelTop + labelH);
+            ctx.DrawText(LabelText, _lookingFormat, labelRect, _lookingLabelBrush);
+        }
+        finally
+        {
+            // Restore original opacities so other draw passes are unaffected.
+            _spinnerTrackBrush.Opacity  = prevTrackOp;
+            _spinnerArcBrush.Opacity    = prevArcOp;
+            _lookingLabelBrush.Opacity  = prevLabelOp;
+        }
+    }
+
+    /// <summary>
     /// Geometry fallback for the microphone when no Segoe icon font is installed: a
     /// rounded-rect capsule body, an arc cradle, a short stem, and a base line — all in the
     /// light-grey text colour. Drawn with the device context's stroke primitives.
@@ -431,6 +587,10 @@ internal sealed class ForegroundOverlay : IDisposable
 
     public void Dispose()
     {
+        _lookingLabelBrush?.Dispose();
+        _spinnerArcBrush?.Dispose();
+        _spinnerTrackBrush?.Dispose();
+        _lookingFormat?.Dispose();
         _citationBrush?.Dispose();
         _errorBrush?.Dispose();
         _answerBrush?.Dispose();
