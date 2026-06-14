@@ -4,6 +4,7 @@ using Windows.UI;
 using Windows.UI.Composition;
 using Windows.UI.Composition.Desktop;
 using WinRT;
+using Spotlight.Shell.Input;
 using Spotlight.Shell.Interop;
 using Spotlight.Shell.Render;
 
@@ -44,6 +45,9 @@ internal sealed class CompositorHost : IDisposable
     private bool _hotkeyRegistered;           // Alt+Space toggle registered OK?
     private Win32.NOTIFYICONDATA _trayData;   // kept alive for the lifetime of the tray icon
     private bool _trayAdded;
+
+    // Editable text buffer — owns the query text + caret state while the overlay is shown.
+    private readonly TextInputField _inputField = new();
 
     private int _dumpIndex;
     private bool _vsyncPaced;   // true when the host loop paces on the frame-latency waitable
@@ -404,7 +408,7 @@ internal sealed class CompositorHost : IDisposable
                 int timerId = (int)wParam;
                 if (timerId == TimerRender)
                 {
-                    _glassRenderer?.RenderFrame();
+                    _glassRenderer?.RenderFrame(_inputField.Text, _inputField.CaretIndex);
                     // Automatic preview dump disabled — press Ctrl+Alt+S to dump on demand.
                     return IntPtr.Zero;
                 }
@@ -416,7 +420,46 @@ internal sealed class CompositorHost : IDisposable
                     Hide();
                     return IntPtr.Zero;
                 }
+                if (_visible)
+                {
+                    bool ctrl = (Win32.GetKeyState(Win32.VK_CONTROL) & 0x8000) != 0;
+                    int vk = (int)wParam;
+
+                    if (ctrl)
+                    {
+                        // Ctrl+A / Ctrl+C / Ctrl+V — only when Ctrl is held.
+                        if      (vk == Win32.VK_A) { _inputField.SelectAll();      return IntPtr.Zero; }
+                        else if (vk == Win32.VK_C) { _inputField.CopySelection();  return IntPtr.Zero; }
+                        else if (vk == Win32.VK_V) { _inputField.Paste();          return IntPtr.Zero; }
+                    }
+                    else
+                    {
+                        // Navigation / deletion keys (not Ctrl-modified).
+                        if      (vk == Win32.VK_BACK)   { _inputField.Backspace(); return IntPtr.Zero; }
+                        else if (vk == Win32.VK_DELETE) { _inputField.Delete();    return IntPtr.Zero; }
+                        else if (vk == Win32.VK_LEFT)   { _inputField.MoveLeft();  return IntPtr.Zero; }
+                        else if (vk == Win32.VK_RIGHT)  { _inputField.MoveRight(); return IntPtr.Zero; }
+                        else if (vk == Win32.VK_HOME)   { _inputField.MoveHome();  return IntPtr.Zero; }
+                        else if (vk == Win32.VK_END)    { _inputField.MoveEnd();   return IntPtr.Zero; }
+                        // VK_RETURN (Enter) is intentionally not handled here — reserved for
+                        // Task 4 (submit query / StreamAsync). Leave as a clear seam: fall through.
+                    }
+                }
                 break;
+
+            case Win32.WM_CHAR:
+            {
+                // WM_CHAR delivers translated Unicode code units (UTF-16). Filter:
+                //   - codepoints < 0x20 are control characters (Backspace=0x08, Enter=0x0D,
+                //     Tab=0x09, etc.) — already handled via WM_KEYDOWN or not handled at all.
+                //   - Surrogate pairs (0xD800–0xDFFF) — rare; skip for v1 (no IME, no emoji).
+                char ch = (char)(uint)wParam;
+                if (_visible && ch >= 0x20 && (ch < 0xD800 || ch > 0xDFFF))
+                {
+                    _inputField.InsertText(ch.ToString());
+                }
+                return IntPtr.Zero;
+            }
             case Win32.WM_ACTIVATE:
                 // Focus-loss hides the overlay. The low word of wParam is the activation state;
                 // WA_INACTIVE means another window took focus. Ignore while dragging (we hold
@@ -595,7 +638,7 @@ internal sealed class CompositorHost : IDisposable
             uint r = Win32.MsgWaitForMultipleObjectsEx(
                 1, handles, Win32.INFINITE, Win32.QS_ALLINPUT, Win32.MWMO_INPUTAVAILABLE);
             if (r == Win32.WAIT_OBJECT_0)
-                _glassRenderer?.RenderFrame();
+                _glassRenderer?.RenderFrame(_inputField.Text, _inputField.CaretIndex);
             // r == WAIT_OBJECT_0 + 1 -> input pending; handled by the drain at loop top.
         }
         Log("Message loop exited cleanly (vsync-paced).");

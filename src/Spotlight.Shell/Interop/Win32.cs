@@ -39,14 +39,35 @@ internal static class Win32
     public const uint WM_ENTERSIZEMOVE = 0x0231;
     public const uint WM_EXITSIZEMOVE = 0x0232;
 
-    // Keyboard + activation/focus (Esc-to-hide, focus-loss-to-hide).
+    // Keyboard + activation/focus (Esc-to-hide, focus-loss-to-hide, text input).
     public const uint WM_KEYDOWN = 0x0100;
+    public const uint WM_CHAR   = 0x0102;   // translated printable character (via TranslateMessage)
     public const uint WM_ACTIVATE = 0x0006;
     public const uint WM_KILLFOCUS = 0x0008;
     public const uint WM_COMMAND = 0x0111;
     public const int WA_INACTIVE = 0;
     public const int VK_ESCAPE = 0x1B;
     public const uint VK_SPACE = 0x20;
+
+    // Navigation / editing virtual keys used by TextInputField.
+    public const int VK_BACK    = 0x08;   // Backspace
+    public const int VK_DELETE  = 0x2E;   // Delete
+    public const int VK_LEFT    = 0x25;   // Left arrow
+    public const int VK_RIGHT   = 0x27;   // Right arrow
+    public const int VK_HOME    = 0x24;
+    public const int VK_END     = 0x23;
+    public const int VK_RETURN  = 0x0D;   // Enter — reserved for Task 4 (not handled yet)
+    public const int VK_CONTROL = 0x11;
+    public const int VK_A       = 0x41;   // Ctrl+A  select-all
+    public const int VK_C       = 0x43;   // Ctrl+C  copy
+    public const int VK_V       = 0x56;   // Ctrl+V  paste
+
+    /// <summary>
+    /// Returns the async key-state of <paramref name="vKey"/>. The high-order bit (0x8000)
+    /// is set when the key is physically held down.
+    /// </summary>
+    [DllImport("user32.dll")]
+    public static extern short GetKeyState(int vKey);
 
     // Base for application-defined window messages. Used for the tray icon callback.
     public const uint WM_APP = 0x8000;
@@ -346,6 +367,49 @@ internal static class Win32
     // Wraps a DXGI device as a WinRT IDirect3DDevice (IInspectable). Lives in d3d11.dll.
     [DllImport("d3d11.dll", EntryPoint = "CreateDirect3D11DeviceFromDXGIDevice", SetLastError = true)]
     public static extern int CreateDirect3D11DeviceFromDXGIDevice(IntPtr dxgiDevice, out IntPtr graphicsDevice);
+
+    // ---- Clipboard (CF_UNICODETEXT) — used by Win32Clipboard in TextInputField.cs ----
+
+    public const uint CF_UNICODETEXT = 13;
+    public const uint GMEM_MOVEABLE  = 0x0002;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool OpenClipboard(IntPtr hWndNewOwner);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool CloseClipboard();
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool EmptyClipboard();
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetClipboardData(uint uFormat);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool IsClipboardFormatAvailable(uint format);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr GlobalAlloc(uint uFlags, UIntPtr dwBytes);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr GlobalLock(IntPtr hMem);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool GlobalUnlock(IntPtr hMem);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern UIntPtr GlobalSize(IntPtr hMem);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr GlobalFree(IntPtr hMem);
 
     // ---- Dispatcher queue (required before creating a Compositor on a thread) ----
 

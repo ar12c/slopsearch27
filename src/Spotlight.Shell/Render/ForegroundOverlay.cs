@@ -171,7 +171,18 @@ internal sealed class ForegroundOverlay : IDisposable
     /// <c>ctx.Target</c> to the backbuffer and called <c>ctx.BeginDraw()</c>. This method
     /// does NOT BeginDraw/EndDraw, set/clear the target, or Clear the surface.
     /// </summary>
-    public void Draw(D2D.ID2D1DeviceContext ctx, int width, int height)
+    /// <param name="ctx">Active Direct2D device context (inside BeginDraw).</param>
+    /// <param name="width">Pill width in physical pixels.</param>
+    /// <param name="height">Pill height in physical pixels.</param>
+    /// <param name="queryText">
+    /// Current buffer text from <c>TextInputField.Text</c>. Empty string shows the
+    /// placeholder. The overlay never stores this — it is passed fresh each frame.
+    /// </param>
+    /// <param name="caretIndex">
+    /// Insertion-point index within <paramref name="queryText"/> (0 … Length inclusive).
+    /// </param>
+    public void Draw(D2D.ID2D1DeviceContext ctx, int width, int height,
+                     string queryText = "", int caretIndex = 0)
     {
         if (!_initialized) return;
         EnsureFormats(height);
@@ -179,27 +190,73 @@ internal sealed class ForegroundOverlay : IDisposable
         float h = height;
         float w = width;
 
-        // ---- Caret geometry ---------------------------------------------------
-        float caretH = h * 0.42f;            // ~63px
-        float caretW = 4f;                   // ~4px wide, rounded ends
-        float caretCx = h * 0.40f;           // caret centre x — sits just left of the text
-        float caretTop = (h - caretH) * 0.5f;
-        float caretBottom = caretTop + caretH;
-        float caretLeft = caretCx - caretW * 0.5f;
-        float caretRight = caretCx + caretW * 0.5f;
-        float caretRadius = caretW * 0.5f;   // fully rounded ends
+        bool hasText = queryText.Length > 0;
 
-        // ---- Text layout rect -------------------------------------------------
-        // Left edge ~ h*0.52 (~78px); vertically centred via ParagraphAlignment.Center.
+        // ---- Text layout constants -------------------------------------------
+        // Left edge ~ h*0.52 (~78px); right leaves room for the mic.
         float textLeft = h * 0.52f;
-        float textRight = w - h * 0.5f - h * 0.34f; // leave room before the mic on the right
-        var textRect = new Vortice.RawRectF(textLeft, 0f, textRight, h);
-        ctx.DrawText(PlaceholderText, _textFormat!, textRect, _textBrush!);
+        float textRight = w - h * 0.5f - h * 0.34f;
 
-        // ---- Prismatic caret --------------------------------------------------
-        // Update the vertical gradient span to the caret's height each frame.
+        // ---- Compute caret X via DirectWrite layout --------------------------
+        // When the buffer has text, build a throw-away IDWriteTextLayout for the
+        // substring up to the caret index and read its trailing hit-test position.
+        // When empty (placeholder), the caret sits at its fixed left-of-text position.
+        float caretCx;
+
+        if (hasText && _dwriteFactory is not null && _textFormat is not null)
+        {
+            // Layout width: full available text width (so text never wraps in one line).
+            float layoutW = Math.Max(1f, textRight - textLeft);
+
+            // Clamp caretIndex to valid range (defensive).
+            int ci = Math.Clamp(caretIndex, 0, queryText.Length);
+
+            // Create a text layout for the prefix up to the caret.
+            // We measure the full string in the layout and ask for the caret position at ci.
+            using IDWriteTextLayout layout = _dwriteFactory.CreateTextLayout(
+                queryText, _textFormat, layoutW, h);
+
+            // HitTestTextPosition returns the caret rect for position ci.
+            // isTrailingHit=false → leading edge of the character at ci.
+            layout.HitTestTextPosition(
+                (uint)ci,
+                false,                    // isTrailingHit
+                out float caretX,
+                out float _caretY,        // y relative to layout origin
+                out _);                   // HitTestMetrics (unused)
+
+            caretCx = textLeft + caretX;
+        }
+        else
+        {
+            // Placeholder mode: fixed position just left of the placeholder text.
+            caretCx = h * 0.40f;
+        }
+
+        // ---- Caret geometry --------------------------------------------------
+        float caretH = h * 0.42f;
+        float caretW = 4f;
+        float caretTop    = (h - caretH) * 0.5f;
+        float caretBottom = caretTop + caretH;
+        float caretLeft   = caretCx - caretW * 0.5f;
+        float caretRight  = caretCx + caretW * 0.5f;
+        float caretRadius = caretW * 0.5f;
+
+        // ---- Draw text or placeholder ----------------------------------------
+        var textRect = new Vortice.RawRectF(textLeft, 0f, textRight, h);
+        if (hasText)
+        {
+            ctx.DrawText(queryText, _textFormat!, textRect, _textBrush!);
+        }
+        else
+        {
+            // Placeholder: grey and slightly dimmer than typed text.
+            ctx.DrawText(PlaceholderText, _textFormat!, textRect, _textBrush!);
+        }
+
+        // ---- Prismatic caret -------------------------------------------------
         _caretBrush!.StartPoint = new Vector2(caretCx, caretTop);
-        _caretBrush!.EndPoint = new Vector2(caretCx, caretBottom);
+        _caretBrush!.EndPoint   = new Vector2(caretCx, caretBottom);
 
         // Faint chromatic offset copies (reddish +1px right, bluish -1px left), low opacity.
         var caretRedRect = new D2D.RoundedRectangle(
@@ -218,11 +275,10 @@ internal sealed class ForegroundOverlay : IDisposable
             caretRadius, caretRadius);
         ctx.FillRoundedRectangle(caretRect, _caretBrush!);
 
-        // ---- Microphone (right side) ------------------------------------------
-        // Right edge ~ x = w - h*0.5 (~width-75); centred vertically.
-        float micSize = h * 0.34f;
+        // ---- Microphone (right side) -----------------------------------------
+        float micSize     = h * 0.34f;
         float micRightEdge = w - h * 0.5f;
-        float micLeft = micRightEdge - micSize;
+        float micLeft     = micRightEdge - micSize;
         var micRect = new Vortice.RawRectF(micLeft, 0f, micRightEdge, h);
 
         if (_micFontAvailable)

@@ -92,6 +92,12 @@ internal sealed class GlassRenderer : IDisposable
     // over the finished glass each frame.
     private ForegroundOverlay? _overlay;
 
+    // Current query text + caret index, updated by the host each call to RenderFrame.
+    // Stored as fields so DrawOverlay (called deep in the render path) can use them
+    // without threading parameters through every private helper.
+    private string _queryText  = string.Empty;
+    private int    _caretIndex = 0;
+
     private bool _drawnOnce;
     private long _presentCount;
 
@@ -433,8 +439,17 @@ internal sealed class GlassRenderer : IDisposable
     /// EVERY tick (even with no new capture frame) so the glass tracks the moving pill over a
     /// static desktop. Falls back to the static gradient until the first frame arrives.
     /// </summary>
-    public void RenderFrame()
+    /// <summary>
+    /// Refreshes the glass from the live desktop. Called every compositor tick.
+    /// </summary>
+    /// <param name="queryText">Current buffer text from <c>TextInputField.Text</c>; empty = show placeholder.</param>
+    /// <param name="caretIndex">Insertion-point index within <paramref name="queryText"/>.</param>
+    public void RenderFrame(string queryText = "", int caretIndex = 0)
     {
+        // Cache the text state so DrawOverlay can use it without passing through every helper.
+        _queryText  = queryText;
+        _caretIndex = caretIndex;
+
         // Refresh the cached full-monitor capture if a new frame arrived.
         if (_backdrop is not null
             && _backdrop.TryGetLatestTexture(out ID3D11Texture2D? captured, out _, out _))
@@ -556,7 +571,7 @@ internal sealed class GlassRenderer : IDisposable
 
         _d2dContext!.Target = target;
         _d2dContext!.BeginDraw();
-        _overlay.Draw(_d2dContext!, _width, _height);
+        _overlay.Draw(_d2dContext!, _width, _height, _queryText, _caretIndex);
         _d2dContext!.EndDraw();
         _d2dContext!.Target = null;
     }
