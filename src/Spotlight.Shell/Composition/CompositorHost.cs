@@ -150,9 +150,9 @@ internal sealed class CompositorHost : IDisposable
     public CompositorHost()
     {
         // Build the Ask-AI view model. SystemPromptProvider loads the bundled prompt; the
-        // SettingsSource reads %AppData% / OPENAI_API_KEY (Task 8 replaces it with DPAPI).
+        // SettingsService reads %AppData% / OPENAI_API_KEY and DPAPI-decrypts the stored key.
         string? systemPrompt = SystemPromptProvider.Resolve();
-        _viewModel = new SpotlightViewModel(new AiClient(), systemPrompt, SettingsSource.Load)
+        _viewModel = new SpotlightViewModel(new AiClient(), systemPrompt, SettingsService.Load)
         {
             // Task 8 wires this to open the real settings panel; for now log the intent.
             RequestOpenSettings = () => Log("RequestOpenSettings: would open settings panel (Task 8)."),
@@ -177,6 +177,10 @@ internal sealed class CompositorHost : IDisposable
         _cardHeight = cardHeight;
         _winWidth = winW;
         _winHeight = winH;
+
+        // First-run: drop a settings.json template (defaults, no key) so the file exists for the
+        // user to inspect/edit and for the settings panel to write back to (spec §7).
+        SettingsService.EnsureTemplate();
 
         EnsureDispatcherQueue();
         CreateWindow(winW, winH, margin);
