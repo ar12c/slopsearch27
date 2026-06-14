@@ -15,4 +15,11 @@ public interface IAiClient
     /// network/HTTP/parse failures — surface them as an Error event instead.
     /// </summary>
     IAsyncEnumerable<AiStreamEvent> StreamAsync(string query, AiEndpoint endpoint, CancellationToken ct = default);
+
+    /// <summary>
+    /// Fetches the list of available model ids from <c>GET {endpoint.BaseUrl}/models</c>.
+    /// Consistent with the no-throw contract: returns an <b>empty list</b> on any failure
+    /// (non-success HTTP, network exception, or malformed/missing JSON). Never throws.
+    /// </summary>
+    Task<IReadOnlyList<string>> ListModelsAsync(AiEndpoint endpoint, CancellationToken ct = default);
 }

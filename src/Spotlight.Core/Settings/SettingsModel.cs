@@ -10,4 +10,6 @@ public sealed class SettingsModel
     public string Model { get; set; } = "gpt-4o-mini-search-preview";
     public string? ApiKey { get; set; }
     public string Hotkey { get; set; } = "Alt+Space";
+    /// <summary>Cached list of model ids fetched from the endpoint. Shell populates this via ListModelsAsync.</summary>
+    public string[] Models { get; set; } = Array.Empty<string>();
 }

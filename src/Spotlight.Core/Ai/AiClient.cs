@@ -32,10 +32,15 @@ public sealed class AiClient : IAiClient
         using var request = new HttpRequestMessage(HttpMethod.Post, url);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", endpoint.ApiKey);
 
+        var messages = new List<object>();
+        if (!string.IsNullOrEmpty(endpoint.SystemPrompt))
+            messages.Add(new { role = "system", content = endpoint.SystemPrompt });
+        messages.Add(new { role = "user", content = query });
+
         var bodyJson = JsonSerializer.Serialize(new
         {
             model = endpoint.Model,
-            messages = new[] { new { role = "user", content = query } },
+            messages,
             stream = true,
         });
         request.Content = new StringContent(bodyJson, Encoding.UTF8, "application/json");
@@ -82,6 +87,38 @@ public sealed class AiClient : IAiClient
 
             if (!sawDone)
                 yield return AiStreamEvent.Done();
+        }
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<string>> ListModelsAsync(AiEndpoint endpoint, CancellationToken ct = default)
+    {
+        var url = endpoint.BaseUrl.TrimEnd('/') + "/models";
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, url);
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", endpoint.ApiKey);
+
+            using var response = await _http.SendAsync(request, ct).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+                return Array.Empty<string>();
+
+            var json = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            using var doc = JsonDocument.Parse(json);
+            if (!doc.RootElement.TryGetProperty("data", out var data))
+                return Array.Empty<string>();
+
+            var ids = new List<string>();
+            foreach (var item in data.EnumerateArray())
+            {
+                if (item.TryGetProperty("id", out var idProp))
+                    ids.Add(idProp.GetString() ?? string.Empty);
+            }
+            return ids;
+        }
+        catch
+        {
+            return Array.Empty<string>();
         }
     }
 
