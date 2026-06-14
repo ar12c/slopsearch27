@@ -65,16 +65,16 @@ internal sealed class GlassRenderer : IDisposable
     private long _presentCount;
 
     // ---- Tunables (cbuffer Params; defaults per the Liquid Glass brief) -------
-    public float RimWidth = 16f;
-    public float DispStrength = 16f;
-    public float ChromaSpread = 0.30f;
-    public float SpecStrength = 0.8f;
-    public float Sheen = 0.18f;
+    public float RimWidth = 36f;
+    public float DispStrength = 28f;
+    public float ChromaSpread = 0.40f;
+    public float SpecStrength = 0.45f;
+    public float Sheen = 0.06f;
     public Vector2 LightDir = new(-0.6f, -0.8f);
     public Vector3 TintTop = new(0.04f, 0.04f, 0.05f);
-    public float TintTopA = 0.55f;
+    public float TintTopA = 0.30f;
     public Vector3 TintBottom = new(0.20f, 0.20f, 0.22f);
-    public float TintBottomA = 0.12f;
+    public float TintBottomA = 0.05f;
 
     /// <summary>
     /// Mirrors the HLSL <c>cbuffer Params</c> exactly (16-byte register packing). Each
@@ -237,8 +237,8 @@ internal sealed class GlassRenderer : IDisposable
     {
         var ctx = _d2dContext!;
 
-        _blur = new D2DEffects.GaussianBlur(ctx) { StandardDeviation = 12f };
-        _saturation = new D2DEffects.Saturation(ctx) { Value = 1.4f };
+        _blur = new D2DEffects.GaussianBlur(ctx) { StandardDeviation = 2f };
+        _saturation = new D2DEffects.Saturation(ctx) { Value = 1.5f };
 
         // chain: _cropTarget -> blur -> saturation -> (drawn into _blurTex)
         _blur.SetInput(0, _cropTarget, true);
@@ -410,7 +410,7 @@ internal sealed class GlassRenderer : IDisposable
         var p = new RefractionParams
         {
             PillSize = new Vector2(_width, _height),
-            CornerRadius = MathF.Min(28f, _height / 2f),
+            CornerRadius = MathF.Min(40f, _height / 2f),
             RimWidth = RimWidth,
             DispStrength = DispStrength,
             ChromaSpread = ChromaSpread,
@@ -500,7 +500,7 @@ internal sealed class GlassRenderer : IDisposable
 
         var ctx = _d2dContext!;
         float w = _width, h = _height;
-        float radius = MathF.Min(28f, h / 2f);
+        float radius = MathF.Min(40f, h / 2f);
         var rounded = new D2D.RoundedRectangle(new Vortice.RawRectF(0f, 0f, w, h), radius, radius);
         using var clipGeo = ctx.Factory.CreateRoundedRectangleGeometry(rounded);
         using var clipLayer = ctx.CreateLayer(null);

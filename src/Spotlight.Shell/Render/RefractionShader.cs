@@ -69,28 +69,32 @@ float4 PS(VSOut i) : SV_Target
     float dyp = sdRoundRect(p + float2(0,1), halfSz, CornerRadius) - sdRoundRect(p - float2(0,1), halfSz, CornerRadius);
     float2 n  = normalize(float2(dxp, dyp) + 1e-5);   // points outward
 
-    // Rim factor: ~0 in the center, ramps to 1 within RimWidth of the edge.
-    float depth = -sd;                                 // distance inside the glass
-    float rim   = 1.0 - saturate(depth / RimWidth);
-    rim = pow(rim, 1.6);                               // concentrate the bend at the very edge
+    // Edge bevel: 1 right at the rim, falling smoothly to 0 once RimWidth inside.
+    // This models a thick rounded glass bead whose surface tilts hardest at the edge.
+    float depth = -sd;                                  // distance inside the glass
+    float edge  = 1.0 - smoothstep(0.0, RimWidth, depth);
+    float bend  = pow(edge, 1.6) * DispStrength;        // strong refraction at the rim
 
-    // Inward displacement (toward center) -> samples interior pixels, magnifying like a lens bead.
-    float2 dispPx = (-n) * (rim * DispStrength);
-    float2 dispUV = dispPx / PillSize;
+    // Refract: bend the backdrop sample inward along the edge normal. A gentle global
+    // magnification (sample pulled toward centre) makes the whole panel read as a lens
+    // bulging the desktop behind it, not a flat blurred cut-out.
+    const float Magnify = 0.05;
+    float2 toCenter = (0.5 - i.uv);
+    float2 dispUV   = (-n) * bend / PillSize + toCenter * Magnify * (0.35 + 0.65 * edge);
+    float2 baseUV   = i.uv + dispUV;
 
-    // Chromatic dispersion: R/G/B sampled at different displacement magnitudes -> prismatic fringe.
-    float2 uvR = i.uv + dispUV * (1.0 + ChromaSpread);
-    float2 uvG = i.uv + dispUV;
-    float2 uvB = i.uv + dispUV * (1.0 - ChromaSpread);
+    // Chromatic dispersion, concentrated at the rim where the glass bends light most:
+    // R/G/B fetched along the displacement at different magnitudes -> prismatic fringe.
+    float  chroma = ChromaSpread * (0.4 + 0.6 * edge);
     float3 refr = float3(
-        Backdrop.Sample(Samp, uvR).r,
-        Backdrop.Sample(Samp, uvG).g,
-        Backdrop.Sample(Samp, uvB).b);
+        Backdrop.Sample(Samp, baseUV + dispUV * chroma).r,
+        Backdrop.Sample(Samp, baseUV).g,
+        Backdrop.Sample(Samp, baseUV - dispUV * chroma).b);
 
-    // Specular glint where the curved edge faces the light, plus a soft rim sheen.
-    float ndl  = saturate(dot(n, normalize(LightDir)));
-    float spec = pow(ndl, 6.0) * rim * SpecStrength;
-    float sheen = rim * Sheen;
+    // Tight specular glint where the curved edge faces the light + a faint rim sheen.
+    float ndl   = saturate(dot(n, normalize(LightDir)));
+    float spec  = pow(ndl, 10.0) * edge * SpecStrength;
+    float sheen = edge * edge * Sheen;
     refr += spec + sheen;
 
     // Dark-top -> translucent-bottom tint over the refraction.
