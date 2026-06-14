@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Liquid Spotlight — flow demo</title>
+<style>
+  :root {
+    --spring: cubic-bezier(.32, 1.35, .5, 1);  /* snappy spring */
+    --bar-w: 740px;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+
+  body {
+    font-family: -apple-system, "Segoe UI", system-ui, sans-serif;
+    color: #fff;
+    overflow: hidden;
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    background:
+      repeating-linear-gradient(
+        90deg,
+        #00b4ff 0 7%, #0033ff 7% 13%, #8a00ff 13% 19%, #d6009a 19% 25%,
+        #ff0033 25% 31%, #ff6a00 31% 37%, #ffd400 37% 43%, #7bff00 43% 49%,
+        #00ff66 49% 55%, #00ffd0 55% 61%, #00b4ff 61% 67%, #0033ff 67% 73%,
+        #8a00ff 73% 79%, #ff0033 79% 85%, #ff6a00 85% 91%, #ffd400 91% 100%
+      );
+    background-size: 200% 100%;
+    animation: drift 26s linear infinite;
+  }
+  @keyframes drift { to { background-position: 200% 0; } }
+
+  .stage {
+    margin-top: 13vh;
+    width: var(--bar-w);
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  /* ---- shared glass: REVERSE-EXPONENTIAL black-top -> liquid-glass-bottom ---- */
+  /* Alpha holds rich near the top, then decays along a convex (exponential) curve. */
+  .glass {
+    position: relative;
+    backdrop-filter: blur(26px) saturate(135%);
+    -webkit-backdrop-filter: blur(26px) saturate(135%);
+    background: linear-gradient(180deg,
+      rgba(0,0,0,.97)   0%,
+      rgba(0,0,0,.955)  8%,
+      rgba(0,0,0,.905) 18%,
+      rgba(0,0,0,.80)  30%,
+      rgba(5,5,7,.63)  44%,
+      rgba(12,12,16,.45) 58%,
+      rgba(20,20,26,.295) 72%,
+      rgba(30,30,38,.165) 86%,
+      rgba(42,42,52,.07) 100%);
+    border: 1px solid rgba(255,255,255,.10);
+    box-shadow:
+      0 28px 70px rgba(0,0,0,.42),
+      inset 0 1px 0 rgba(255,255,255,.14);
+  }
+  .glass::after {
+    content: "";
+    position: absolute; inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    background: linear-gradient(180deg, rgba(255,255,255,.06), transparent 30%);
+  }
+
+  /* ---- the search bar (capsule) ---- */
+  .bar {
+    height: 86px;
+    border-radius: 43px;
+    display: flex;
+    align-items: center;
+    padding: 0 34px;
+    transform: scale(.97);
+    opacity: 0;
+    animation: summon .28s var(--spring) forwards;
+  }
+  @keyframes summon { to { transform: scale(1); opacity: 1; } }
+
+  .query {
+    flex: 1;
+    font-size: 30px;
+    font-weight: 400;
+    white-space: nowrap;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+  }
+  .query .placeholder { color: rgba(255,255,255,.45); }
+  .caret {
+    display: inline-block;
+    width: 2.5px; height: 34px; margin-left: 2px;
+    border-radius: 2px;
+    background: linear-gradient(180deg, #ff5ca8, #7c9cff, #4ad6ff);
+    animation: blink 1.1s steps(1) infinite;
+  }
+  @keyframes blink { 50% { opacity: 0; } }
+
+  .mic { opacity: .8; }
+  .mic svg { display: block; }
+
+  /* ---- ONE morphing panel: small "Looking into it" pill -> expands into the answers ---- */
+  .panel {
+    align-self: center;       /* starts compact + centered, grows out symmetrically */
+    width: 210px;
+    height: 0;
+    margin-top: 0;
+    opacity: 0;
+    overflow: hidden;
+    position: relative;
+    border-radius: 22px;
+    transform: scale(.55);     /* hidden = scaled down; entrance scales UP to 1 */
+    transform-origin: top center;
+    transition:
+      transform    .34s var(--spring),
+      width        .36s var(--spring),
+      height       .32s var(--spring),
+      border-radius .32s ease,
+      margin-top   .24s var(--spring),
+      opacity      .18s ease;
+  }
+  .panel.show   { margin-top: 14px; opacity: 1; transform: scale(1); }
+  .panel.answer { border-radius: 46px; }
+
+  /* the "Looking into it" content floats centered over the panel and crossfades out */
+  .look-content {
+    position: absolute; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+    gap: 9px;
+    font-size: 14.5px;
+    color: rgba(255,255,255,.86);
+    white-space: nowrap;
+    transition: opacity .16s ease;
+  }
+  .spinner {
+    width: 15px; height: 15px;
+    border-radius: 50%;
+    border: 2px solid rgba(255,255,255,.25);
+    border-top-color: #fff;
+    animation: spin .7s linear infinite;
+    flex: 0 0 auto;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .answer-inner {
+    padding: 28px 38px;
+    opacity: 0;
+    transition: opacity .2s ease;
+  }
+  .panel.answer .answer-inner { opacity: 1; }
+
+  .row {
+    font-size: 19px;
+    line-height: 1.5;
+    color: rgba(255,255,255,.92);
+    margin-bottom: 10px;
+    opacity: 0;
+    transform: translateY(9px);
+    filter: blur(7px);
+    animation: rowReveal .26s var(--spring) forwards;
+  }
+  @keyframes rowReveal {
+    0%   { opacity: 0; transform: translateY(9px);  filter: blur(7px); }
+    70%  { opacity: 1; transform: translateY(-2px); filter: blur(0); }
+    100% { opacity: 1; transform: translateY(0);    filter: blur(0); }
+  }
+  .row:last-child { margin-bottom: 0; }
+  .row.chip {
+    display: inline-block;
+    font-size: 14px;
+    color: rgba(255,255,255,.7);
+    background: rgba(255,255,255,.10);
+    border: 1px solid rgba(255,255,255,.14);
+    border-radius: 999px;
+    padding: 5px 12px;
+    margin-top: 4px;
+  }
+
+  .hint {
+    position: fixed; bottom: 22px; left: 0; right: 0;
+    text-align: center; font-size: 13px;
+    color: rgba(255,255,255,.75);
+    text-shadow: 0 1px 6px rgba(0,0,0,.6);
+  }
+  .hint kbd {
+    background: rgba(0,0,0,.45); border: 1px solid rgba(255,255,255,.25);
+    border-radius: 6px; padding: 2px 7px; font-family: inherit;
+  }
+  .replay {
+    position: fixed; top: 18px; right: 18px;
+    background: rgba(0,0,0,.45); color: #fff;
+    border: 1px solid rgba(255,255,255,.25);
+    border-radius: 10px; padding: 8px 14px; font-size: 13px; cursor: pointer;
+    backdrop-filter: blur(10px);
+  }
+  .replay:hover { background: rgba(0,0,0,.65); }
+</style>
+</head>
+<body>
+  <button class="replay" onclick="resetDemo()">↺ Replay</button>
+
+  <div class="stage">
+    <div class="glass bar">
+      <div class="query" id="query"><span class="placeholder" id="ph">Search or Ask</span><span id="typed"></span><span class="caret" id="caret"></span></div>
+      <span class="mic" title="mic (decorative)">
+        <svg width="22" height="30" viewBox="0 0 22 30" fill="none">
+          <rect x="7" y="1" width="8" height="16" rx="4" stroke="white" stroke-width="1.6"/>
+          <path d="M2 13a9 9 0 0 0 18 0" stroke="white" stroke-width="1.6" fill="none"/>
+          <line x1="11" y1="22" x2="11" y2="29" stroke="white" stroke-width="1.6"/>
+        </svg>
+      </span>
+    </div>
+
+    <div class="glass panel" id="panel">
+      <div class="look-content" id="lookContent"><span class="spinner"></span><span>Looking into it…</span></div>
+      <div class="answer-inner" id="cardInner"></div>
+    </div>
+  </div>
+
+  <div class="hint">
+    Type anything and press <kbd>Enter</kbd> — or just hit <kbd>Enter</kbd> for the canned flow. <kbd>Esc</kbd> resets.
+  </div>
+
+<script>
+  const ph      = document.getElementById('ph');
+  const typedEl = document.getElementById('typed');
+  const panel   = document.getElementById('panel');
+  const lookContent = document.getElementById('lookContent');
+  const cardInner = document.getElementById('cardInner');
+
+  const ANSWER = [
+    "The Eiffel Tower is 330 m (1,083 ft) tall — about an 81-storey building.",
+    "It was completed in 1889 for the World's Fair and was the tallest structure on Earth for 41 years.",
+    "Heat expands the iron, so in summer the top can lean ~17 cm away from the sun.",
+    { chip: "wikipedia.org" }
+  ];
+
+  let state = 'idle';
+  let buffer = '';
+  let timers = [];
+  const clearTimers = () => { timers.forEach(clearTimeout); timers = []; };
+  const after = (ms, fn) => timers.push(setTimeout(fn, ms));
+
+  function renderQuery() {
+    typedEl.textContent = buffer;
+    ph.style.display = buffer.length ? 'none' : 'inline';
+  }
+
+  // grow the panel to fit its content — smooth because height is transitioned
+  function fitAnswer() { panel.style.height = cardInner.offsetHeight + 'px'; }
+
+  function submit() {
+    if (state === 'looking' || state === 'answering') return;
+    state = 'looking';
+    // small "Looking into it" pill expands below the search bar
+    panel.classList.add('show');
+    panel.style.width = '210px';
+    panel.style.height = '40px';
+    lookContent.style.opacity = '1';
+    after(620, openAnswer);                 // quick beat, then the pill MORPHS into the answers
+  }
+
+  function openAnswer() {
+    state = 'answering';
+    lookContent.style.opacity = '0';        // crossfade the "Looking into it" text out
+    panel.classList.add('answer');          // border-radius 22 -> 46
+    panel.style.width = '740px';            // pill widens to the full answer bar (px = smooth)
+    cardInner.innerHTML = '';
+
+    ANSWER.forEach((item, i) => {
+      after(120 + i * 150, () => {
+        const div = document.createElement('div');
+        if (typeof item === 'string') { div.className = 'row'; div.textContent = item; }
+        else { div.className = 'row chip'; div.textContent = item.chip; }
+        cardInner.appendChild(div);
+        fitAnswer();                        // height animates up to the new content height
+      });
+    });
+  }
+
+  function typeCanned(text, done) {
+    state = 'typing';
+    buffer = '';
+    let i = 0;
+    (function step() {
+      if (i < text.length) {
+        buffer += text[i++];
+        renderQuery();
+        after(34 + Math.random() * 26, step);
+      } else { state = 'idle'; done && done(); }
+    })();
+  }
+
+  function resetDemo() {
+    clearTimers();
+    state = 'idle';
+    buffer = '';
+    renderQuery();
+    panel.classList.remove('show', 'answer');
+    panel.style.width = '210px';
+    panel.style.height = '0px';
+    lookContent.style.opacity = '1';
+    cardInner.innerHTML = '';
+    after(400, () => typeCanned('How tall is the Eiffel Tower?', () => after(280, submit)));
+  }
+
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { resetDemo(); return; }
+    if (e.key === 'Enter')  { e.preventDefault(); clearTimers(); submit(); return; }
+    if (state === 'looking' || state === 'answering') return;
+    if (e.key === 'Backspace') { buffer = buffer.slice(0, -1); renderQuery(); return; }
+    if (e.key.length === 1) { buffer += e.key; renderQuery(); }
+  });
+
+  resetDemo();
+</script>
+</body>
+</html>

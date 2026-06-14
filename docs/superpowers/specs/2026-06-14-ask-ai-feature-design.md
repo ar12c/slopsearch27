@@ -224,3 +224,44 @@ Shell rendering/motion/input is verified by building the exe and handing it to t
 7. **Settings + live models** — `SettingsService` (DPAPI), gear button, settings panel over the card body, `ListModelsAsync` dropdown.
 
 Each step ends with a build + a screenshot hand-off for the visual steps.
+
+---
+
+## 13. Revision (2026-06-14b) — validated via web demo
+
+A browser flow demo (`web-demo/spotlight-demo.html`) was built to judge motion/feel before touching the
+shader. The user approved the flow below. **It revises the locked "springy metaball liquid-split" (§4 / step 5).**
+
+### 13.1 Activation model (replaces the §6 "Enter → split" framing)
+The Apple Spotlight/Siri model: typing searches **apps** (app search deferred — reserved `QueryRouter`
+seam), and **when no app matches, the query defaults to Ask AI**. Until app search exists, every Enter
+routes to AI. No new gesture or hotkey — the activation *is* the no-match fallback.
+
+### 13.2 Shape + material
+- **Search bar = full capsule** — corner radius = height/2 (fully rounded side ends).
+- **Answer panel = fully-rounded** soft corners (~46 px), not a tall rounded-rect with sharp-ish corners.
+- **Reverse-exponential gradient** — the black-top→glass-bottom alpha holds rich near the top, then decays
+  along a convex (exponential) curve to a faint glass foot. Not a linear ramp.
+
+### 13.3 Motion (replaces the metaball split — NO smin neck/bridge)
+The pill and answer are **separate clean panels** connected by a **scale-up morph**, not a fluid merge:
+1. **Enter →** a small **"Looking into it…" pill** (spinner + label) appears below the search bar and
+   **scales up** (`scale .55 → 1`, spring) — a pop entrance, not a height unroll.
+2. After a short beat (~600 ms), that pill **morphs into the answer panel**: it widens to full width, its
+   corners soften, and the "Looking into it" label crossfades out.
+3. The answer panel's **height grows smoothly downward** as rows arrive (animated/transitioned height —
+   explicitly NOT a choppy step). Scaling/expansion is downward (origin = top center).
+4. **Row reveal** unchanged in spirit (§4): rise + subtle rebound + blur→sharp, quick top-to-bottom stagger.
+5. **Fast timings throughout** — the demo runs ≈0.24–0.36 s per transition; tune against the demo, not the
+   older ~360–440 ms figures in §4.
+
+### 13.4 Native mapping (supersedes steps 4–6)
+- **Shader:** drop the `smin` *blend* — render the pill and card squircles with `kBlend ≈ 0` (plain `min`,
+  two disjoint clean bodies) so there are **no side-notch artifacts**. The merged-body code from step 4 stays
+  but the neck is disabled.
+- **Motion:** the "morph" maps to animating the **card squircle's half-extents (`bCard`) + corner radius +
+  a whole-card scale**, plus the looking-label crossfade — driven by the `Spring` evaluator (still step 5).
+  No animated `kBlend` neck/snap.
+- **State machine:** add an explicit **`Looking`** state (Enter → Looking → first token → Answered),
+  surfaced as the scaling "Looking into it…" pill.
+- `web-demo/spotlight-demo.html` is the **visual reference of record** for steps 5–6.
