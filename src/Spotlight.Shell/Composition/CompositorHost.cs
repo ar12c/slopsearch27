@@ -140,6 +140,10 @@ internal sealed class CompositorHost : IDisposable
     // "Looking into it" → "Working" label switch via LookingLabel.ForElapsed.
     private float _lookingStartSec;
 
+    // True while the answer panel is expanded (the ↗ button toggles it). Reset to false on a new
+    // query (entering Looking) and on a fresh summon. The renderer reads it via GlassRenderer.Expanded.
+    private bool _expanded;
+
     // Geometry snapshot captured at the START of a phase so springs interpolate FROM wherever the
     // previous phase had reached (no pops when phases chain mid-flight). All in window-centre-origin
     // px to match the shader basis. *_card* are the card rect; cornerR is its corner radius.
@@ -426,6 +430,7 @@ internal sealed class CompositorHost : IDisposable
         _settingsOpen = false;
         _lastSettingsOpen = false;
         CancelSettingsFetch();
+        _expanded = false;
 
         // No leftover text selection or in-progress mouse gesture on a fresh summon.
         _answerSel = null;
@@ -1060,6 +1065,7 @@ internal sealed class CompositorHost : IDisposable
         // Advance the loading label ("Looking into it" → "Working") based on time since we
         // entered the Looking phase. Harmless when not loading (only drawn during the look phase).
         _glassRenderer.LookingLabelText = LookingLabel.ForElapsed(now - _lookingStartSec);
+        _glassRenderer.Expanded = _expanded; // renderer flips the expand glyph (↗/↙) to match
 
         _glassRenderer.SetBodyGeometry(
             pillCenter, pillHalf,
@@ -1084,6 +1090,7 @@ internal sealed class CompositorHost : IDisposable
                 // Idle→Looking: the small pill pops in (scale .55→1).
                 _phase = MorphPhase.LookEntrance;
                 _lookingStartSec = now; // start the label clock for Looking→Working
+                _expanded = false;      // a new query always opens collapsed
                 break;
 
             case SpotlightState.Streaming:
@@ -1333,6 +1340,19 @@ internal sealed class CompositorHost : IDisposable
                 {
                     if (_settingsOpen) CloseSettings(save: false);
                     else               OpenSettings();
+                    return IntPtr.Zero;
+                }
+
+                // Close (✕) on the answer panel → dismiss the overlay (same as Esc / focus loss).
+                if (_glassRenderer is not null && PointInRect(cx, cy, _glassRenderer.CloseRectPx))
+                {
+                    BeginDismiss();
+                    return IntPtr.Zero;
+                }
+                // Expand (↗) on the answer panel → toggle the larger floating panel.
+                if (_glassRenderer is not null && PointInRect(cx, cy, _glassRenderer.ExpandRectPx))
+                {
+                    _expanded = !_expanded;
                     return IntPtr.Zero;
                 }
 
