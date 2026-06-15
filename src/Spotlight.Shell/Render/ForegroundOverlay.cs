@@ -1565,7 +1565,7 @@ internal sealed class ForegroundOverlay : IDisposable
     /// <param name="cardLeft">Card left edge in target px.</param>
     /// <param name="cardTop">Card top edge in target px.</param>
     /// <param name="cardWidth">Card width in target px.</param>
-    /// <param name="pillHeight">Pill height in physical px — sizes the buttons.</param>
+    /// <param name="pillHeight">Pill height in target px — sizes the buttons.</param>
     /// <param name="expanded">True when the panel is currently expanded (flips ↗ to a restore glyph).</param>
     public void DrawCardChrome(D2D.ID2D1DeviceContext ctx, float cardLeft, float cardTop,
                                float cardWidth, int pillHeight, bool expanded)
@@ -1606,21 +1606,23 @@ internal sealed class ForegroundOverlay : IDisposable
         }
         else if (!expanded)
         {
-            // ↗ : shaft bottom-left → top-right, arrowhead at top-right.
+            // Corner-style arrow: a diagonal shaft with axis-aligned barbs at the tip (↗ collapsed / ↙ restore).
+            float barb = g * 0.62f;                                         // barb length (tunable; shorter than shaft half-size g)
             var tail = new System.Numerics.Vector2(cx - g, cy + g);
-            var head = new System.Numerics.Vector2(cx + g, cy - g);
-            ctx.DrawLine(tail, head, _chromeBrush, 2f);
-            ctx.DrawLine(head, new System.Numerics.Vector2(head.X - g, head.Y), _chromeBrush, 2f);
-            ctx.DrawLine(head, new System.Numerics.Vector2(head.X, head.Y + g), _chromeBrush, 2f);
+            var tip  = new System.Numerics.Vector2(cx + g, cy - g);
+            ctx.DrawLine(tail, tip, _chromeBrush, 2f);
+            ctx.DrawLine(tip, new System.Numerics.Vector2(tip.X - barb, tip.Y), _chromeBrush, 2f);
+            ctx.DrawLine(tip, new System.Numerics.Vector2(tip.X, tip.Y + barb), _chromeBrush, 2f);
         }
         else
         {
             // ↙ (restore): shaft top-right → bottom-left, arrowhead at bottom-left.
+            float barb = g * 0.62f;                                         // barb length (tunable)
             var tail = new System.Numerics.Vector2(cx + g, cy - g);
-            var head = new System.Numerics.Vector2(cx - g, cy + g);
-            ctx.DrawLine(tail, head, _chromeBrush, 2f);
-            ctx.DrawLine(head, new System.Numerics.Vector2(head.X + g, head.Y), _chromeBrush, 2f);
-            ctx.DrawLine(head, new System.Numerics.Vector2(head.X, head.Y - g), _chromeBrush, 2f);
+            var tip  = new System.Numerics.Vector2(cx - g, cy + g);
+            ctx.DrawLine(tail, tip, _chromeBrush, 2f);
+            ctx.DrawLine(tip, new System.Numerics.Vector2(tip.X + barb, tip.Y), _chromeBrush, 2f);
+            ctx.DrawLine(tip, new System.Numerics.Vector2(tip.X, tip.Y - barb), _chromeBrush, 2f);
         }
 
         _chromeBrush.Opacity = 1f; // restore default for the next user of this brush
