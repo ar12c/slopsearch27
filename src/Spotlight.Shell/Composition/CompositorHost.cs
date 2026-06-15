@@ -73,6 +73,7 @@ internal sealed class CompositorHost : IDisposable
     private readonly SettingsPanel _settingsPanel = new();
     private bool _settingsOpen;
     private bool _lastSettingsOpen; // previous-frame _settingsOpen, to detect open/close edges
+    private bool _lastExpanded; // previous-frame _expanded, to detect expand/restore toggles
     private float _modelScrollPx;   // vertical scroll offset (px) of the settings model list
     private int _lastSelectedModel = -1; // tracks selection changes to auto-scroll the selected row into view
 
@@ -1045,6 +1046,31 @@ internal sealed class CompositorHost : IDisposable
         {
             HandleStateTransition(_lastState, state, now);
             _lastState = state;
+        }
+
+        // Expand/restore toggled while the answer panel is open → re-morph so BOTH width and height
+        // spring to the new size (Tracking alone would snap the width). Other transitions above keep
+        // _lastExpanded in sync via the unconditional assignment below.
+        if (!_settingsOpen && _expanded != _lastExpanded
+            && (state == SpotlightState.Answered || state == SpotlightState.Streaming || state == SpotlightState.Error))
+        {
+            SnapshotFrom();
+            _phaseStartSec = now;
+            _phase = MorphPhase.Morph;
+            _trackTargetHalfY = -1f; // re-seed Tracking height after the morph hands off
+        }
+        _lastExpanded = _expanded;
+
+        // Expanded answer panel: grow the card targets toward a larger floating panel, clamped to
+        // the window work area (keep a margin from the edges). Both Morph and Tracking read these,
+        // and an expand/restore toggle (handled above) fires a fresh Morph so the change springs.
+        if (_expanded)
+        {
+            const float ExpandWidthFactor = 1.6f; // expanded width vs the pill (tunable)
+            float maxHalfX = (_winWidth * 0.5f) - _margin;
+            fullHalfX = MathF.Min(maxHalfX, (_pillWidth * 0.5f) * ExpandWidthFactor);
+            float maxHalfY = ((_winHeight * 0.5f) - _margin - cardTopY) * 0.5f; // bottom stays within margin
+            contentHalfY = MathF.Max(lookHalfY, maxHalfY);
         }
 
         // ---- Evaluate the active phase into _cur* (eased, window-centre-origin px). ---------
