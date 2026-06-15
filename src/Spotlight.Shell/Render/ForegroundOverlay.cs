@@ -97,6 +97,19 @@ internal sealed class ForegroundOverlay : IDisposable
     /// has run for the current frame; the host uses it to hit-test settings-toggle clicks.</summary>
     public Vortice.RawRectF GearRect => _gearRect;
 
+    // Close/expand button rects in TARGET px, valid after DrawCardChrome — the host hit-tests these.
+    private Vortice.RawRectF _closeRect;
+    private Vortice.RawRectF _expandRect;
+
+    /// <summary>The close (✕) button's rect in TARGET px. Valid only after <see cref="DrawCardChrome"/>;
+    /// reset to default by <see cref="ClearChromeRects"/> when the answer panel isn't shown.</summary>
+    public Vortice.RawRectF CloseRect => _closeRect;
+    /// <summary>The expand (↗) button's rect in TARGET px. See <see cref="CloseRect"/>.</summary>
+    public Vortice.RawRectF ExpandRect => _expandRect;
+
+    /// <summary>Clears the chrome hit rects so stale rects can't be clicked when the panel is hidden.</summary>
+    public void ClearChromeRects() { _closeRect = default; _expandRect = default; }
+
     /// <summary>
     /// A plain-fields snapshot of the settings-panel state the overlay draws from (Task 8). Built by
     /// the host from the App-layer <c>SettingsPanel</c> each frame so the Render layer keeps no upward
@@ -227,6 +240,10 @@ internal sealed class ForegroundOverlay : IDisposable
     private D2D.ID2D1SolidColorBrush? _orbGlowBrush;  // faint wide glow halo around each orb
     private D2D.ID2D1SolidColorBrush? _orbCoreBrush;  // bright filled core of each orb
     private D2D.ID2D1SolidColorBrush? _lookingLabelBrush; // label text
+
+    // Answer-panel chrome (close/expand) — pure-glass buttons: white, opacity set per sub-draw
+    // (faint fill, brighter rim, bright glyph) so the buttons read as glass with NO black gradient.
+    private D2D.ID2D1SolidColorBrush? _chromeBrush;
 
     // ---- Task 8: settings panel brushes -------------------------------------
     // All legible over the dark glass. Tunable colours; opacities chosen for hierarchy.
@@ -380,6 +397,7 @@ internal sealed class ForegroundOverlay : IDisposable
         _orbGlowBrush  = ctx.CreateSolidColorBrush(new Color4(1.0f, 1.0f, 1.0f, 0.25f));
         _orbCoreBrush  = ctx.CreateSolidColorBrush(new Color4(1.0f, 1.0f, 1.0f, 1.0f));
         _lookingLabelBrush  = ctx.CreateSolidColorBrush(new Color4(1.0f, 1.0f, 1.0f, 0.86f));
+        _chromeBrush = ctx.CreateSolidColorBrush(new Color4(1.0f, 1.0f, 1.0f, 1.0f));
 
         // Task 8 — settings panel brushes (all tunable; chosen to read over the dark glass).
         _settingsLabelBrush     = ctx.CreateSolidColorBrush(new Color4(0.70f, 0.72f, 0.78f, 0.85f)); // dim label
@@ -1539,6 +1557,76 @@ internal sealed class ForegroundOverlay : IDisposable
     }
 
     /// <summary>
+    /// Draws the answer-panel chrome — a pure-glass close (✕) button at top-left and an
+    /// expand/restore button at top-right — and records their hit rects (target px). The buttons
+    /// are translucent glass (faint fill + bright rim + glyph), no black gradient.
+    /// </summary>
+    /// <param name="ctx">Active D2D device context (inside BeginDraw).</param>
+    /// <param name="cardLeft">Card left edge in target px.</param>
+    /// <param name="cardTop">Card top edge in target px.</param>
+    /// <param name="cardWidth">Card width in target px.</param>
+    /// <param name="pillHeight">Pill height in physical px — sizes the buttons.</param>
+    /// <param name="expanded">True when the panel is currently expanded (flips ↗ to a restore glyph).</param>
+    public void DrawCardChrome(D2D.ID2D1DeviceContext ctx, float cardLeft, float cardTop,
+                               float cardWidth, int pillHeight, bool expanded)
+    {
+        if (!_initialized || _chromeBrush is null) return;
+
+        float r     = pillHeight * 0.26f;   // button radius (tunable)
+        float inset = pillHeight * 0.20f;   // gap from the card corner (tunable)
+        float cy       = cardTop + inset + r;
+        float closeCx  = cardLeft + inset + r;
+        float expandCx = cardLeft + cardWidth - inset - r;
+
+        _closeRect  = new Vortice.RawRectF(closeCx - r, cy - r, closeCx + r, cy + r);
+        _expandRect = new Vortice.RawRectF(expandCx - r, cy - r, expandCx + r, cy + r);
+
+        DrawGlassButton(ctx, closeCx, cy, r, isClose: true,  expanded: false);
+        DrawGlassButton(ctx, expandCx, cy, r, isClose: false, expanded: expanded);
+    }
+
+    private void DrawGlassButton(D2D.ID2D1DeviceContext ctx, float cx, float cy, float r,
+                                 bool isClose, bool expanded)
+    {
+        var center = new System.Numerics.Vector2(cx, cy);
+
+        // Glass body: faint fill + bright rim (pure glass — no black gradient).
+        _chromeBrush!.Opacity = 0.10f;                                  // fill (tunable)
+        ctx.FillEllipse(new D2D.Ellipse(center, r, r), _chromeBrush);
+        _chromeBrush.Opacity = 0.55f;                                   // rim (tunable)
+        ctx.DrawEllipse(new D2D.Ellipse(center, r, r), _chromeBrush, 1.5f);
+
+        // Glyph.
+        _chromeBrush.Opacity = 0.92f;                                   // glyph (tunable)
+        float g = r * 0.42f;                                            // glyph half-size (tunable)
+        if (isClose)
+        {
+            ctx.DrawLine(new System.Numerics.Vector2(cx - g, cy - g), new System.Numerics.Vector2(cx + g, cy + g), _chromeBrush, 2f);
+            ctx.DrawLine(new System.Numerics.Vector2(cx - g, cy + g), new System.Numerics.Vector2(cx + g, cy - g), _chromeBrush, 2f);
+        }
+        else if (!expanded)
+        {
+            // ↗ : shaft bottom-left → top-right, arrowhead at top-right.
+            var tail = new System.Numerics.Vector2(cx - g, cy + g);
+            var head = new System.Numerics.Vector2(cx + g, cy - g);
+            ctx.DrawLine(tail, head, _chromeBrush, 2f);
+            ctx.DrawLine(head, new System.Numerics.Vector2(head.X - g, head.Y), _chromeBrush, 2f);
+            ctx.DrawLine(head, new System.Numerics.Vector2(head.X, head.Y + g), _chromeBrush, 2f);
+        }
+        else
+        {
+            // ↙ (restore): shaft top-right → bottom-left, arrowhead at bottom-left.
+            var tail = new System.Numerics.Vector2(cx + g, cy - g);
+            var head = new System.Numerics.Vector2(cx - g, cy + g);
+            ctx.DrawLine(tail, head, _chromeBrush, 2f);
+            ctx.DrawLine(head, new System.Numerics.Vector2(head.X + g, head.Y), _chromeBrush, 2f);
+            ctx.DrawLine(head, new System.Numerics.Vector2(head.X, head.Y - g), _chromeBrush, 2f);
+        }
+
+        _chromeBrush.Opacity = 1f; // restore default for the next user of this brush
+    }
+
+    /// <summary>
     /// Draws the settings panel content (Task 8) inside the morphed card rect: three section labels
     /// (Base URL, API Key, Model) each over a rounded field box with its text and — in the focused
     /// field — a caret, then the model list (highlighting the selection, or the notice when empty),
@@ -1980,6 +2068,7 @@ internal sealed class ForegroundOverlay : IDisposable
         _lookingLabelBrush?.Dispose();
         _orbCoreBrush?.Dispose();
         _orbGlowBrush?.Dispose();
+        _chromeBrush?.Dispose();
         _lookingFormat?.Dispose();
         _citationBrush?.Dispose();
         _errorBrush?.Dispose();
