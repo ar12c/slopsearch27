@@ -62,6 +62,18 @@ internal sealed class ForegroundOverlay : IDisposable
 
     private const string PlaceholderText = "Search or Ask";
 
+    // The placeholder string actually drawn this frame. Defaults to PlaceholderText (top pill /
+    // Idle); the renderer sets it to "Ask" for the answered-panel follow-up bar before calling Draw.
+    private string _activePlaceholder = PlaceholderText;
+
+    /// <summary>Placeholder prompt for the NEXT <see cref="Draw"/> (empty field). Set per-call by the
+    /// renderer: "Search or Ask" for the top pill, "Ask" for the answered-panel follow-up bar.</summary>
+    public string ActivePlaceholder
+    {
+        get => _activePlaceholder;
+        set => _activePlaceholder = string.IsNullOrEmpty(value) ? PlaceholderText : value;
+    }
+
     // Segoe Fluent Icons / Segoe MDL2 microphone glyph.
     private const string MicGlyph = "";
 
@@ -215,6 +227,7 @@ internal sealed class ForegroundOverlay : IDisposable
 
     // ---- Answer rows (Task 4: plain text below the pill) ----------------------
     private IDWriteTextFormat? _answerFormat;   // answer body rows
+    private IDWriteTextFormat? _titleFormat;    // Task 8: bold question title at the card top
     private D2D.ID2D1SolidColorBrush? _answerBrush;    // normal answer text (near-white)
     private D2D.ID2D1SolidColorBrush? _errorBrush;     // red-ish error rows
     private D2D.ID2D1SolidColorBrush? _citationBrush;  // dimmed citation chips
@@ -508,6 +521,7 @@ internal sealed class ForegroundOverlay : IDisposable
         _placeholderFormat?.Dispose();
         _micFormat?.Dispose();
         _answerFormat?.Dispose();
+        _titleFormat?.Dispose();
 
         float bodySize = height * 0.30f; // ~45px at h=150
 
@@ -576,6 +590,19 @@ internal sealed class ForegroundOverlay : IDisposable
         _answerFormat.WordWrapping = WordWrapping.EmergencyBreak;
         float answerLineH = height * 0.26f;
         _answerFormat.SetLineSpacing(LineSpacingMethod.Uniform, answerLineH, answerLineH * 0.8f);
+
+        // Task 8 — bold question TITLE at the top of the answer card (macOS layout). Sized between
+        // the query (0.30) and answer body (0.20); bold so it reads as a heading. Wraps within the
+        // card width and grows downward (the renderer measures the same wrap to offset the rows).
+        float titleSize = height * 0.26f;
+        _titleFormat = MakeAppTextFormat(
+            FontWeight.SemiBold,
+            FontStyle.Normal,
+            FontStretch.Normal,
+            titleSize);
+        _titleFormat.TextAlignment = TextAlignment.Leading;
+        _titleFormat.ParagraphAlignment = ParagraphAlignment.Near;
+        _titleFormat.WordWrapping = WordWrapping.Wrap;
 
         // Task 5 — "Looking into it…" label format.
         // ~14.5px at a 60px pill height (height * 0.242). Tune the coefficient for visual weight.
@@ -785,7 +812,7 @@ internal sealed class ForegroundOverlay : IDisposable
         {
             // Placeholder: bold prompt, vertically centred in the base height, same grey gradient.
             var phRect = new Vortice.RawRectF(textLeft, pillTop, textRight, pillTop + h);
-            ctx.DrawText(PlaceholderText, _placeholderFormat ?? _textFormat!, phRect,
+            ctx.DrawText(_activePlaceholder, _placeholderFormat ?? _textFormat!, phRect,
                 _textGradientBrush ?? (D2D.ID2D1Brush)_textBrush!);
         }
         queryLayout?.Dispose();
@@ -1556,17 +1583,73 @@ internal sealed class ForegroundOverlay : IDisposable
         }
     }
 
+    // ---- Task 8: answered-panel title (macOS layout) --------------------------
+    // The chrome row (close/expand) occupies inset + 2·r ≈ pillHeight·0.72 from the card top
+    // (see DrawCardChrome: inset=0.20·h, r=0.26·h). The title begins just below it; the answer
+    // rows begin below the title. These fractions keep title / rows / Ask-bar geometry in sync
+    // across DrawCardTitle, MeasureCardTitleHeight, and the renderer's rows-top + hit-tests.
+    /// <summary>Fraction of the base pill height from the card top to the title top (below the chrome
+    /// row). The renderer reads this to place the answer rows below the title.</summary>
+    public const float TitleTopFrac = 0.78f;   // title top = cardTop + pillHeight·TitleTopFrac
+
+    /// <summary>Left/right inset for the title (matches the answer rows' <see cref="AnswerPadFrac"/>).</summary>
+    private static float TitleInset(float h) => h * AnswerPadFrac;
+
     /// <summary>
-    /// Draws the answer-panel chrome — a pure-glass close (✕) button at top-left and an
-    /// expand/restore button at top-right — and records their hit rects (target px). The buttons
-    /// are translucent glass (faint fill + bright rim + glyph), no black gradient.
+    /// Wrap width (px) available to the title inside a card of <paramref name="cardWidth"/> at the
+    /// given base pill height. Shared by draw, measure, and the rows-top calculation.
+    /// </summary>
+    private static float TitleWrapWidth(float cardWidth, float h)
+        => MathF.Max(1f, cardWidth - TitleInset(h) * 2f);
+
+    /// <summary>
+    /// Measures the title's wrapped height (px) for <paramref name="title"/> in a card of the given
+    /// width at base pill height <paramref name="pillHeight"/>. Returns 0 for an empty title. The
+    /// renderer adds this to the title top to find where the answer rows begin.
+    /// </summary>
+    public float MeasureCardTitleHeight(string title, float cardWidth, int pillHeight)
+    {
+        if (!_initialized || string.IsNullOrEmpty(title) || _dwriteFactory is null) return 0f;
+        EnsureFormats(pillHeight);
+        if (_titleFormat is null) return 0f;
+        float wrapW = TitleWrapWidth(cardWidth, pillHeight);
+        using IDWriteTextLayout layout = _dwriteFactory.CreateTextLayout(title, _titleFormat, wrapW, 100000f);
+        return layout.Metrics.Height;
+    }
+
+    /// <summary>
+    /// Draws the submitted question as a bold title at the top of the answer card, just below the
+    /// chrome row. Mirrors <see cref="MeasureCardTitleHeight"/> geometry so the rows that follow
+    /// line up. No-op for an empty title.
     /// </summary>
     /// <param name="ctx">Active D2D device context (inside BeginDraw).</param>
     /// <param name="cardLeft">Card left edge in target px.</param>
     /// <param name="cardTop">Card top edge in target px.</param>
     /// <param name="cardWidth">Card width in target px.</param>
-    /// <param name="pillHeight">Pill height in target px — sizes the buttons.</param>
-    /// <param name="expanded">True when the panel is currently expanded (flips ↗ to a restore glyph).</param>
+    /// <param name="pillHeight">Base pill height in target px — sizes the title font/insets.</param>
+    /// <param name="title">The submitted question.</param>
+    public void DrawCardTitle(D2D.ID2D1DeviceContext ctx, float cardLeft, float cardTop,
+                              float cardWidth, int pillHeight, string title)
+    {
+        if (!_initialized || string.IsNullOrEmpty(title)) return;
+        EnsureFormats(pillHeight);
+        if (_titleFormat is null || _textBrush is null || _dwriteFactory is null) return;
+
+        float h = pillHeight;
+        float left = cardLeft + TitleInset(h);
+        float top  = cardTop + h * TitleTopFrac;
+        float wrapW = TitleWrapWidth(cardWidth, h);
+
+        using IDWriteTextLayout layout = _dwriteFactory.CreateTextLayout(title, _titleFormat, wrapW, 100000f);
+        ctx.DrawTextLayout(new Vector2(left, top), layout,
+            (D2D.ID2D1Brush)_textBrush, D2D.DrawTextOptions.None);
+    }
+
+    /// <summary>
+    /// Draws the answer-panel chrome — a pure-glass close (✕) button at top-left and an
+    /// expand/restore button at top-right — and records their hit rects (target px). The buttons
+    /// are translucent glass (faint fill + bright rim + glyph), no black gradient.
+    /// </summary>
     public void DrawCardChrome(D2D.ID2D1DeviceContext ctx, float cardLeft, float cardTop,
                                float cardWidth, int pillHeight, bool expanded)
     {
@@ -2078,6 +2161,7 @@ internal sealed class ForegroundOverlay : IDisposable
         _quoteBarBrush?.Dispose();
         _answerBrush?.Dispose();
         _answerFormat?.Dispose();
+        _titleFormat?.Dispose();
         _micGeomBrush?.Dispose();
         _caretBlueBrush?.Dispose();
         _caretRedBrush?.Dispose();

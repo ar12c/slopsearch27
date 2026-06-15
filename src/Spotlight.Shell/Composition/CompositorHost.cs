@@ -846,6 +846,15 @@ internal sealed class CompositorHost : IDisposable
             _glassRenderer.SettingsMode = _settingsOpen;
             if (_settingsOpen)
                 _glassRenderer.SettingsViewState = BuildSettingsView();
+
+            // Task 8 — answered-panel layout: in Answered/Streaming/Error the live field relocates
+            // to the bottom "Ask" bar and the submitted query shows as the card title. Idle/Looking
+            // keep the top pill (AnswerLayout false). Settings owns the card, so never both at once.
+            SpotlightState st = _viewModel.State;
+            bool answerLayout = !_settingsOpen
+                && (st == SpotlightState.Answered || st == SpotlightState.Streaming || st == SpotlightState.Error);
+            _glassRenderer.AnswerLayout = answerLayout;
+            _glassRenderer.Title = answerLayout ? _viewModel.Question : string.Empty;
         }
 
         _glassRenderer?.RenderFrame(_inputField.Text, _inputField.CaretIndex, _renderRows,
@@ -1320,6 +1329,21 @@ internal sealed class CompositorHost : IDisposable
 
         float topInset  = _pillHeight * ForegroundOverlay.AnswerPadFrac;  // matches GlassRenderer._rowsTopPx
         float bottomPad = _pillHeight * ForegroundOverlay.AnswerPadFrac;  // symmetric bottom padding
+
+        // Task 8 — answered-panel layout reserves room for the bold title at the top and the "Ask"
+        // follow-up bar at the bottom, so the answer rows sit clear of both. The title region runs
+        // from the card top (TitleTopFrac·h, below the chrome) plus the measured wrapped title plus a
+        // small gap; the Ask bar adds one pill height plus its inset above the card's bottom pad.
+        SpotlightState st = _viewModel.State;
+        bool answerLayout = st == SpotlightState.Answered || st == SpotlightState.Streaming || st == SpotlightState.Error;
+        if (answerLayout && _glassRenderer is not null)
+        {
+            float titleH = _glassRenderer.MeasureCardTitleHeightPx(_viewModel.Question, _pillWidth, _pillHeight);
+            if (titleH > 0f)
+                topInset = _pillHeight * ForegroundOverlay.TitleTopFrac + titleH + _pillHeight * 0.10f;
+            bottomPad += _pillHeight + _pillHeight * ForegroundOverlay.AnswerPadFrac; // Ask bar + its inset
+        }
+
         float neededHalfY = (topInset + contentPx + bottomPad) * 0.5f;
         // Floor so even one short row shows a readable panel; cap at the reserved region (beyond
         // which a very long answer clips at the bottom — the accepted trade-off for "grow to fit").
@@ -1604,6 +1628,12 @@ internal sealed class CompositorHost : IDisposable
                                 // Submit the query: route + validate + start the background stream.
                                 // All view-model mutation stays on this message thread.
                                 _viewModel.Submit(_inputField.Text);
+                                // macOS layout: the submitted query becomes the card TITLE (held by
+                                // the view model) and the live field relocates to an EMPTY "Ask"
+                                // follow-up bar at the card bottom. Clear it unless the submit was a
+                                // no-op (whitespace), in which case the field already reads as empty.
+                                if (!string.IsNullOrWhiteSpace(_inputField.Text))
+                                    _inputField.Clear();
                             }
                             return IntPtr.Zero;
                         }

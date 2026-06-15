@@ -225,6 +225,24 @@ internal sealed class GlassRenderer : IDisposable
     /// each frame; defaults to the initial label so the renderer is correct without the host.</summary>
     public string LookingLabelText { get; set; } = "Looking into it";
 
+    // ---- Task 8: answered-panel layout (macOS) ---------------------------------
+    // In the Answered/Streaming/Error states the live query field relocates from the top pill to an
+    // "Ask" follow-up bar pinned to the card BOTTOM, the submitted question shows as a bold title at
+    // the card TOP, and the answer rows sit between them. The host sets these each frame; when
+    // AnswerLayout is false the overlay behaves exactly as before (live field == top pill).
+    /// <summary>True while the answer card owns the live query field (bottom "Ask" bar + title).</summary>
+    public bool AnswerLayout { get; set; }
+    /// <summary>The submitted question, drawn as the bold card title when <see cref="AnswerLayout"/>.</summary>
+    public string Title { get; set; } = string.Empty;
+
+    // The bottom "Ask" bar rect in TARGET px, computed in DrawOverlay from the live card rect so the
+    // hit-test (HitTestQuery) maps to exactly what was drawn. Valid only while _askBarActive is true.
+    private bool _askBarActive;
+    private float _askBarLeftPx, _askBarTopPx, _askBarWidthPx, _askBarHeightPx;
+    // The rows-top actually used by the last DrawAnswerRows (title-offset when AnswerLayout is on).
+    // HitTestAnswer reads this so click-to-place matches what was drawn. Seeded from _rowsTopPx.
+    private float _rowsTopDrawnPx;
+
     /// <summary>The gear button's rect in TARGET px (valid after a Draw). The host hit-tests
     /// settings-toggle clicks against it. Default (all-zero) until the overlay has drawn.</summary>
     public Vortice.RawRectF GearRectPx => _overlay?.GearRect ?? default;
@@ -937,8 +955,22 @@ internal sealed class GlassRenderer : IDisposable
         // the shader, not here; the overlay measures its own wrapped content to fill the tall pill).
         int pillH = (int)MathF.Round(_pillBaseHeightPx > 0 ? _pillBaseHeightPx
                                      : (_pillHeightPx > 0 ? _pillHeightPx : _height));
-        _overlay.Draw(_d2dContext!, pillW, pillH, _queryText, _caretIndex, _pillLeftPx, _pillTopPx,
-                      _querySelStart, _querySelEnd);
+
+        // Task 8 — answered-panel (macOS) layout: the live query field relocates from the top pill
+        // to an "Ask" follow-up bar pinned to the card bottom, with the submitted question as a bold
+        // title at the card top and the answer rows between them. Active only in Answered/Streaming/
+        // Error (the host gates AnswerLayout), and only once the card actually has size — so the
+        // empty top pill never flashes a placeholder above the answer.
+        bool answerBar = AnswerLayout && !SettingsMode && _bCard.X > 0.5f && _bCard.Y > 0.5f;
+        _askBarActive = answerBar;   // hit-test reads this to route clicks to the bottom bar
+
+        if (!answerBar)
+        {
+            // Idle/Looking (and settings): the live field IS the top pill — unchanged path.
+            _overlay.ActivePlaceholder = "Search or Ask";
+            _overlay.Draw(_d2dContext!, pillW, pillH, _queryText, _caretIndex, _pillLeftPx, _pillTopPx,
+                          _querySelStart, _querySelEnd);
+        }
 
         if (SettingsMode)
         {
@@ -965,7 +997,38 @@ internal sealed class GlassRenderer : IDisposable
             return;
         }
 
-        _overlay.DrawAnswerRows(_d2dContext!, pillW, pillH, _answerRows, _pillLeftPx, _rowsTopPx, _answerSel);
+        // Card rect in TARGET px (top-left origin), derived from the shader-basis card geometry.
+        float cHalfW = _width * 0.5f, cHalfH = _height * 0.5f;
+        float cardLeftPx = (_cCard.X + cHalfW) - _bCard.X;
+        float cardTopPx  = (_cCard.Y + cHalfH) - _bCard.Y;
+        float cardWidthPx = _bCard.X * 2f;
+        float cardHeightPx = _bCard.Y * 2f;
+
+        // Default: rows begin where SetBodyGeometry placed them (top inset inside the card).
+        float rowsTop = _rowsTopPx;
+
+        if (answerBar && _overlay is not null)
+        {
+            // ----- Title at the card top (below the chrome row) -----
+            _overlay.DrawCardTitle(_d2dContext!, cardLeftPx, cardTopPx, cardWidthPx, pillH, Title);
+
+            // Rows begin below the (wrapped) title. The title top mirrors DrawCardTitle's geometry;
+            // add the measured title height + a small gap so the answer never overlaps the title.
+            float titleH = _overlay.MeasureCardTitleHeight(Title, cardWidthPx, pillH);
+            if (titleH > 0f)
+                rowsTop = cardTopPx + pillH * ForegroundOverlay.TitleTopFrac + titleH + pillH * 0.10f;
+
+            // ----- "Ask" follow-up bar pinned to the card bottom -----
+            // Reuse the SAME query Draw path (text/caret/selection/mic/gear) at a relocated rect.
+            float barInset = pillH * ForegroundOverlay.AnswerPadFrac;
+            _askBarWidthPx  = MathF.Max(1f, cardWidthPx - barInset * 2f);
+            _askBarHeightPx = pillH;
+            _askBarLeftPx   = cardLeftPx + barInset;
+            _askBarTopPx    = cardTopPx + cardHeightPx - barInset - _askBarHeightPx;
+        }
+
+        _rowsTopDrawnPx = rowsTop;   // hit-test reads this so click-to-place matches the drawn rows
+        _overlay.DrawAnswerRows(_d2dContext!, pillW, pillH, _answerRows, _pillLeftPx, rowsTop, _answerSel);
 
         // Task 5 — "Looking into it…" spinner + label, centered on the card, crossfading out.
         // Only draw while the looking/morph phase is active AND the crossfade is not yet complete.
@@ -995,6 +1058,18 @@ internal sealed class GlassRenderer : IDisposable
         else
         {
             _overlay.ClearChromeRects();
+        }
+
+        // Task 8 — the bottom "Ask" follow-up bar. Drawn LAST so its glyphs/caret sit above the
+        // answer rows even when a long answer scrolls under it. Reuses the query Draw path at the
+        // relocated rect, so caret/selection/wrapping/mic all work without forking the text layout.
+        if (answerBar)
+        {
+            _overlay.ActivePlaceholder = "Ask";
+            _overlay.Draw(_d2dContext!,
+                (int)MathF.Round(_askBarWidthPx), (int)MathF.Round(_askBarHeightPx),
+                _queryText, _caretIndex, _askBarLeftPx, _askBarTopPx,
+                _querySelStart, _querySelEnd);
         }
 
         if (overlayScaled) _d2dContext!.Transform = System.Numerics.Matrix3x2.Identity;
@@ -1380,14 +1455,20 @@ internal sealed class GlassRenderer : IDisposable
                                                 : (_pillHeightPx > 0 ? _pillHeightPx : _height));
     private int PillWpx => (int)MathF.Round(_pillWidthPx > 0 ? _pillWidthPx : _width);
 
-    /// <summary>Insertion index in the query field under (x,y) target px, or null if not on it.</summary>
+    /// <summary>Insertion index in the query field under (x,y) target px, or null if not on it.
+    /// Routes to the bottom "Ask" bar when the answered-panel layout owns the live field, else the
+    /// top pill — matching whichever rect <see cref="DrawOverlay"/> last drew the field at.</summary>
     public int? HitTestQuery(float x, float y)
-        => _overlay?.HitTestQuery(x, y, PillWpx, PillBaseHpx, _queryText, _pillLeftPx, _pillTopPx);
+        => _overlay is null ? null
+         : _askBarActive
+            ? _overlay.HitTestQuery(x, y, (int)MathF.Round(_askBarWidthPx), (int)MathF.Round(_askBarHeightPx),
+                                     _queryText, _askBarLeftPx, _askBarTopPx)
+            : _overlay.HitTestQuery(x, y, PillWpx, PillBaseHpx, _queryText, _pillLeftPx, _pillTopPx);
 
     /// <summary>(row, insertion index) in the answer rows under (x,y) target px, or null.</summary>
     public (int row, int index)? HitTestAnswer(float x, float y)
         => _overlay?.HitTestAnswer(x, y, PillWpx, PillBaseHpx,
-            _answerRows, _pillLeftPx, _rowsTopPx);
+            _answerRows, _pillLeftPx, _rowsTopDrawnPx);
 
     /// <summary>
     /// Total pill height (target px) the query needs at the current pill width — used by the host to
@@ -1411,6 +1492,14 @@ internal sealed class GlassRenderer : IDisposable
     /// </summary>
     public float MeasureAnswerContentHeightPx(IReadOnlyList<RenderRow> rows, int pillWidth, int pillHeight)
         => _overlay?.MeasureAnswerContentHeight(rows, pillWidth, pillHeight) ?? 0f;
+
+    /// <summary>
+    /// Wrapped height (target px) the bold answer-card title occupies in a card of the given width —
+    /// used by the host to reserve room above the answer rows. Returns 0 for an empty title or before
+    /// the overlay's formats exist.
+    /// </summary>
+    public float MeasureCardTitleHeightPx(string title, int cardWidth, int pillHeight)
+        => _overlay?.MeasureCardTitleHeight(title, cardWidth, pillHeight) ?? 0f;
 
     /// <summary>(settings field, insertion index) under (x,y) target px, or null. The masked API key
     /// is passed so indices map to the dots the overlay drew.</summary>
