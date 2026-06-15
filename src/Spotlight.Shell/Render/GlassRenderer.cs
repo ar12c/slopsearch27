@@ -89,6 +89,16 @@ internal sealed class GlassRenderer : IDisposable
     private D2DEffects.GaussianBlur? _blur;
     private D2DEffects.Saturation? _saturation;
 
+    // ---- Dismiss blur pass (offscreen) ---------------------------------------
+    // During the dismiss animation only, the shader + overlay render into _composeTex
+    // instead of straight to the backbuffer; a D2D GaussianBlur then draws _composeTex
+    // into the backbuffer at the current σ. While DismissBlurSigma <= epsilon the
+    // present path is unchanged (shader writes the backbuffer directly).
+    private ID3D11Texture2D? _composeTex;            // full composite (RT|SRV)
+    private ID3D11RenderTargetView? _composeRtv;     // RTV over _composeTex (shader pass dest)
+    private D2D.ID2D1Bitmap1? _composeTarget;        // D2D target over _composeTex (overlay dest + blur input)
+    private D2DEffects.GaussianBlur? _dismissBlur;   // blurs _composeTarget -> backbuffer on dismiss
+
     // Foreground: "Search or Ask" text + prismatic caret + mic glyph, drawn (D2D/DWrite)
     // over the finished glass each frame.
     private ForegroundOverlay? _overlay;
@@ -102,6 +112,13 @@ internal sealed class GlassRenderer : IDisposable
     // Current answer rows (Task 4), latched each RenderFrame the same way as the query text.
     // Empty when idle. The renderer never mutates these — they are owned by the view model.
     private IReadOnlyList<RenderRow> _answerRows = Array.Empty<RenderRow>();
+
+    // Current text selections, latched each RenderFrame. Query selection is a [start,end) index
+    // pair in _queryText (-1 / equal = none); answer selection spans rows (null = none). Settings
+    // selection rides inside SettingsViewState.
+    private int _querySelStart = -1;
+    private int _querySelEnd = -1;
+    private AnswerSelection? _answerSel;
 
     private bool _drawnOnce;
     private long _presentCount;
@@ -188,6 +205,26 @@ internal sealed class GlassRenderer : IDisposable
     public bool SettingsMode { get; set; }
     public ForegroundOverlay.SettingsView SettingsViewState { get; set; }
 
+    /// <summary>
+    /// Gaussian σ (px) for the whole-overlay dismiss blur. 0 (the default) means "not
+    /// dismissing" — the present path writes the backbuffer directly with no extra cost.
+    /// The host ramps this 0 → ~12 over the dismiss animation. See the open/dismiss design spec.
+    /// </summary>
+    public float DismissBlurSigma { get; set; }
+
+    /// <summary>
+    /// Open-pop geometry scale (1 = settled, the default). The host ramps it 1.2 → 1 over the open
+    /// animation. Unlike a Composition Visual.Scale (which magnifies the rendered glass bitmap), this
+    /// scales the pill SDF + corner radius (in <see cref="UpdateParamsBuffer"/>) and the foreground
+    /// overlay (in <see cref="DrawOverlay"/>) about the pill centre, so the shader renders true liquid
+    /// glass at every size. At 1f the present path is unchanged.
+    /// </summary>
+    public float OpenScale { get; set; } = 1f;
+
+    /// <summary>Label drawn on the loading pill ("Looking into it" → "Working"). Set by the host
+    /// each frame; defaults to the initial label so the renderer is correct without the host.</summary>
+    public string LookingLabelText { get; set; } = "Looking into it";
+
     /// <summary>The gear button's rect in TARGET px (valid after a Draw). The host hit-tests
     /// settings-toggle clicks against it. Default (all-zero) until the overlay has drawn.</summary>
     public Vortice.RawRectF GearRectPx => _overlay?.GearRect ?? default;
@@ -223,8 +260,17 @@ internal sealed class GlassRenderer : IDisposable
     private float _pillLeftPx;
     private float _pillTopPx;
     private float _pillWidthPx;
-    private float _pillHeightPx;
+    private float _pillHeightPx;        // GROWN pill height (px) — drives the glass/background geometry only
+    private float _pillBaseHeightPx;    // BASE single-line height (px) — the overlay sizes fonts/padding/icons off this
     private float _rowsTopPx;   // y (target px) where the first answer row is drawn (inside the card)
+
+    /// <summary>
+    /// The nominal single-line pill height in px. The overlay (query text, caret, mic/gear, answer
+    /// rows) is always sized against this so fonts/padding/icons stay constant as the pill grows
+    /// taller to fit a wrapped multi-line query. Set once by the host. Falls back to the grown
+    /// height when never set (legacy callers).
+    /// </summary>
+    public float PillBaseHeightPx { get => _pillBaseHeightPx; set => _pillBaseHeightPx = value; }
 
     /// <summary>
     /// Legacy 5-arg seam (hard on/off). Kept so older callers compile; it forwards to the
@@ -286,7 +332,11 @@ internal sealed class GlassRenderer : IDisposable
         // Answer rows begin just inside the card's top. The card top moves as it grows downward;
         // recompute it from the live card rect so rows stay anchored to the (animated) top edge.
         float cardTopPx = (cardCenter.Y + halfH) - cardHalf.Y;
-        _rowsTopPx = cardTopPx + _pillHeightPx * 0.18f;
+        // Top inset uses the SAME fraction as the answer text's left inset (ForegroundOverlay.
+        // AnswerPadFrac) so the model's response has equal top and left padding inside the card.
+        // Uses the BASE pill height so the inset is constant regardless of query-driven pill growth.
+        float baseHForRows = _pillBaseHeightPx > 0 ? _pillBaseHeightPx : _pillHeightPx;
+        _rowsTopPx = cardTopPx + baseHForRows * ForegroundOverlay.AnswerPadFrac;
 
         // A card with effectively zero area is "absent": collapse it far offscreen so its smin
         // contribution is negligible and clamp the gate off. This is the idle / fully-collapsed
@@ -387,6 +437,7 @@ internal sealed class GlassRenderer : IDisposable
         CreateBackbufferRtv();
         CreatePrivateTextures();
         CreateEffectGraph();
+        CreateDismissBlurResources();
         TryCreateShaderPass();
 
         try
@@ -554,7 +605,7 @@ internal sealed class GlassRenderer : IDisposable
     {
         var ctx = _d2dContext!;
 
-        _blur = new D2DEffects.GaussianBlur(ctx) { StandardDeviation = 2f };
+        _blur = new D2DEffects.GaussianBlur(ctx) { StandardDeviation = 5f };
         _saturation = new D2DEffects.Saturation(ctx) { Value = 1.5f };
 
         // chain: _cropTarget -> blur -> saturation -> (drawn into _blurTex)
@@ -562,6 +613,46 @@ internal sealed class GlassRenderer : IDisposable
         _saturation.SetInput(0, _blur.Output, true);
 
         Log("Effect graph built (blur σ=12, saturation 1.4; output -> _blurTex).");
+    }
+
+    /// <summary>
+    /// Creates the offscreen composite texture (RTV + D2D target) and the dedicated GaussianBlur
+    /// used only during the dismiss animation. Built once; the blur's input is the compose target
+    /// (stable for the renderer's lifetime), so per-frame work is just setting σ and DrawImage.
+    /// </summary>
+    private void CreateDismissBlurResources()
+    {
+        var texDesc = new Texture2DDescription
+        {
+            Width = (uint)_width,
+            Height = (uint)_height,
+            MipLevels = 1,
+            ArraySize = 1,
+            Format = Format.B8G8R8A8_UNorm,
+            SampleDescription = new SampleDescription(1, 0),
+            Usage = ResourceUsage.Default,
+            BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource,
+            CPUAccessFlags = CpuAccessFlags.None,
+            MiscFlags = ResourceOptionFlags.None,
+        };
+        _composeTex = _d3dDevice!.CreateTexture2D(texDesc);
+        _composeRtv = _d3dDevice!.CreateRenderTargetView(_composeTex);
+
+        var bmpProps = new D2D.BitmapProperties1
+        {
+            PixelFormat = new Vortice.DCommon.PixelFormat(Format.B8G8R8A8_UNorm, Vortice.DCommon.AlphaMode.Premultiplied),
+            DpiX = 96f,
+            DpiY = 96f,
+            BitmapOptions = D2D.BitmapOptions.Target,
+        };
+        using (var composeSurf = _composeTex.QueryInterface<IDXGISurface>())
+            _composeTarget = _d2dContext!.CreateBitmapFromDxgiSurface(composeSurf, bmpProps);
+
+        // The blur reads the compose target and is drawn into the backbuffer during dismiss.
+        _dismissBlur = new D2DEffects.GaussianBlur(_d2dContext!) { StandardDeviation = 0f };
+        _dismissBlur.SetInput(0, _composeTarget, true);
+
+        Log($"Dismiss blur resources created ({_width}x{_height}; compose RT|SRV + GaussianBlur).");
     }
 
     /// <summary>
@@ -644,12 +735,17 @@ internal sealed class GlassRenderer : IDisposable
     /// <param name="caretIndex">Insertion-point index within <paramref name="queryText"/>.</param>
     /// <param name="answerRows">Streamed answer rows to draw below the pill (empty when idle).</param>
     public void RenderFrame(string queryText = "", int caretIndex = 0,
-                            IReadOnlyList<RenderRow>? answerRows = null)
+                            IReadOnlyList<RenderRow>? answerRows = null,
+                            int querySelStart = -1, int querySelEnd = -1,
+                            AnswerSelection? answerSel = null)
     {
         // Cache the text state so DrawOverlay can use it without passing through every helper.
         _queryText  = queryText;
         _caretIndex = caretIndex;
         _answerRows = answerRows ?? Array.Empty<RenderRow>();
+        _querySelStart = querySelStart;
+        _querySelEnd = querySelEnd;
+        _answerSel = answerSel;
 
         // Refresh the cached full-monitor capture if a new frame arrived.
         if (_backdrop is not null
@@ -765,15 +861,38 @@ internal sealed class GlassRenderer : IDisposable
         ctx.EndDraw();
         ctx.Target = null;
 
-        // 3. Custom refraction pass writes the swapchain backbuffer directly.
-        if (_shaderReady)
-            RunShaderPass(_backbufferRtv!);
-        else
-            DrawLegacyComposite(); // shader compile failed -> safe D2D fallback
+        // 3+4. Composite (refraction shader + foreground overlay). While dismissing, render
+        //      into the offscreen compose target and gaussian-blur it into the backbuffer;
+        //      otherwise write the backbuffer directly (unchanged hot path).
+        bool dismiss = DismissBlurSigma > 0.05f && _shaderReady
+                       && _composeTarget is not null && _composeRtv is not null;
 
-        // 4. Foreground (text + caret + mic) composited over the glass via D2D, into the cached
-        //    backbuffer target (no per-frame surface wrap).
-        DrawOverlay(_backbufferTarget!);
+        if (dismiss)
+        {
+            RunShaderPass(_composeRtv!);      // refraction -> _composeTex
+            DrawOverlay(_composeTarget!);     // text/caret/rows/settings -> _composeTex
+
+            var d2d = _d2dContext!;
+            _dismissBlur!.StandardDeviation = DismissBlurSigma;
+            d2d.Target = _backbufferTarget!;
+            d2d.BeginDraw();
+            d2d.Clear(new Color4(0f, 0f, 0f, 0f));
+            d2d.DrawImage(_dismissBlur.Output, D2D.InterpolationMode.Linear, D2D.CompositeMode.SourceCopy);
+            d2d.EndDraw();
+            d2d.Target = null;
+        }
+        else
+        {
+            // 3. Custom refraction pass writes the swapchain backbuffer directly.
+            if (_shaderReady)
+                RunShaderPass(_backbufferRtv!);
+            else
+                DrawLegacyComposite(); // shader compile failed -> safe D2D fallback
+
+            // 4. Foreground (text + caret + mic) composited over the glass via D2D, into the cached
+            //    backbuffer target (no per-frame surface wrap).
+            DrawOverlay(_backbufferTarget!);
+        }
 
         _drawnOnce = true;
     }
@@ -789,12 +908,29 @@ internal sealed class GlassRenderer : IDisposable
 
         _d2dContext!.Target = target;
         _d2dContext!.BeginDraw();
+
+        // Open-pop: scale the whole overlay about the pill centre by OpenScale so the text/caret/
+        // mic/gear track the glass (which the shader scales by the same factor). D2D re-rasterises
+        // vector text under the transform, so it stays crisp at scale (no bitmap magnification).
+        // At OpenScale == 1 this is the identity. Reset to identity before each EndDraw below.
+        bool overlayScaled = MathF.Abs(OpenScale - 1f) > 0.001f;
+        if (overlayScaled)
+        {
+            float pivotX = _pillLeftPx + _pillWidthPx * 0.5f;
+            float pivotY = _pillTopPx + _pillHeightPx * 0.5f;
+            _d2dContext!.Transform = System.Numerics.Matrix3x2.CreateScale(OpenScale, new Vector2(pivotX, pivotY));
+        }
         // The overlay is drawn relative to the pill's top-left (the window is now larger than
         // the pill: pill at top-centre, card region below). Pass the pill rect + the answer-row
         // start (inside the card) so query text, caret, mic, and rows all track the pill.
         int pillW = (int)MathF.Round(_pillWidthPx > 0 ? _pillWidthPx : _width);
-        int pillH = (int)MathF.Round(_pillHeightPx > 0 ? _pillHeightPx : _height);
-        _overlay.Draw(_d2dContext!, pillW, pillH, _queryText, _caretIndex, _pillLeftPx, _pillTopPx);
+        // Overlay sizing uses the BASE single-line height so fonts/padding/icons stay constant while
+        // the glass pill GROWS taller for a wrapped multi-line query (the grown height is drawn by
+        // the shader, not here; the overlay measures its own wrapped content to fill the tall pill).
+        int pillH = (int)MathF.Round(_pillBaseHeightPx > 0 ? _pillBaseHeightPx
+                                     : (_pillHeightPx > 0 ? _pillHeightPx : _height));
+        _overlay.Draw(_d2dContext!, pillW, pillH, _queryText, _caretIndex, _pillLeftPx, _pillTopPx,
+                      _querySelStart, _querySelEnd);
 
         if (SettingsMode)
         {
@@ -815,12 +951,13 @@ internal sealed class GlassRenderer : IDisposable
                     panelLeft, panelTop, panelWidth, panelHeight);
             }
 
+            if (overlayScaled) _d2dContext!.Transform = System.Numerics.Matrix3x2.Identity;
             _d2dContext!.EndDraw();
             _d2dContext!.Target = null;
             return;
         }
 
-        _overlay.DrawAnswerRows(_d2dContext!, pillW, pillH, _answerRows, _pillLeftPx, _rowsTopPx);
+        _overlay.DrawAnswerRows(_d2dContext!, pillW, pillH, _answerRows, _pillLeftPx, _rowsTopPx, _answerSel);
 
         // Task 5 — "Looking into it…" spinner + label, centered on the card, crossfading out.
         // Only draw while the looking/morph phase is active AND the crossfade is not yet complete.
@@ -830,19 +967,13 @@ internal sealed class GlassRenderer : IDisposable
         {
             float cardCenterXpx = _cCard.X + _width  * 0.5f;
             float cardCenterYpx = _cCard.Y + _height * 0.5f;
-
-            // lookAlpha: 1 while fully "looking", eases to 0 as the morph completes.
             float lookAlpha = 1f - Math.Clamp(LookToAnswer, 0f, 1f);
-
-            // Spinner angle: 514°/s (= 360° / 0.7 s, matching the CSS reference).
-            // Stopwatch.Elapsed is allocation-free; no heap pressure per frame.
-            float spinnerAngleDeg = (float)(_spinClock.Elapsed.TotalSeconds * 514.0 % 360.0);
-
             _overlay.DrawLookingContent(
                 _d2dContext!, cardCenterXpx, cardCenterYpx,
-                lookAlpha, spinnerAngleDeg, pillH);
+                lookAlpha, _spinClock.Elapsed.TotalSeconds, pillH, LookingLabelText);
         }
 
+        if (overlayScaled) _d2dContext!.Transform = System.Numerics.Matrix3x2.Identity;
         _d2dContext!.EndDraw();
         _d2dContext!.Target = null;
     }
@@ -882,6 +1013,17 @@ internal sealed class GlassRenderer : IDisposable
 
     private void UpdateParamsBuffer()
     {
+        // Open-pop geometry scale: scale the pill (about its own centre) and the card (about the
+        // PILL centre, so the whole body pops as one) by OpenScale. The shader then renders real
+        // glass at the scaled size — no bitmap magnification. At OpenScale == 1 these are identities.
+        float os = OpenScale;
+        Vector2 bPillS = _bPill * os;                       // pill half-extents
+        Vector2 cPillS = _cPill;                            // pill centre fixed (scale about itself)
+        Vector2 cCardS = _cPill + (_cCard - _cPill) * os;   // card centre about the pill centre
+        Vector2 bCardS = _bCard * os;
+        float rPillBase = MathF.Min(CornerRadiusMax,
+                              MathF.Min(_bPill.X, _pillBaseHeightPx > 0 ? _pillBaseHeightPx * 0.5f : _bPill.Y));
+
         var p = new RefractionParams
         {
             PillSize = new Vector2(_width, _height),
@@ -908,15 +1050,18 @@ internal sealed class GlassRenderer : IDisposable
             IOR = IOR,
             TopShade = TopShade,
             // ---- Merged-body geometry (Task 5) ----
-            // rPill keeps the pill a full capsule (corner radius = its short half-extent), so
-            // the pill looks unchanged from the single-SDF era. rCard/nCorner shape the card.
-            rPill = MathF.Min(CornerRadiusMax, MathF.Min(_bPill.X, _bPill.Y)),
-            rCard = _cardCornerRadius,
+            // rPill is clamped to the pill's short half-extent OR the BASE half-height, whichever
+            // is smaller — so as the pill GROWS taller for a wrapped query the corner radius stays
+            // fixed (≈ base height/2). The bar then reads as a rounded rectangle (original end caps,
+            // straight sides) instead of an ever-fatter capsule. Scaled by OpenScale so the open pop
+            // keeps a consistent capsule (corner scales with the geometry).
+            rPill = rPillBase * os,
+            rCard = _cardCornerRadius * os,
             nCorner = CornerExponent,
-            cPill = _cPill,
-            bPill = _bPill,
-            cCard = _cCard,
-            bCard = _bCard,
+            cPill = cPillS,
+            bPill = bPillS,
+            cCard = cCardS,
+            bCard = bCardS,
             kBlend = _kBlend,
             cardOpen = _cardOpen,
         };
@@ -995,6 +1140,11 @@ internal sealed class GlassRenderer : IDisposable
             RunShaderPass(_backbufferRtv!);
         else
             DrawLegacyComposite();
+
+        // Always draw the foreground (query text/placeholder, answer rows, settings panel) even
+        // when there is no live backdrop. The overlay must never depend on WGC capture — without
+        // this, a no-capture frame would show a bare grey pill with no text.
+        DrawOverlay(_backbufferTarget!);
     }
 
     /// <summary>
@@ -1196,6 +1346,57 @@ internal sealed class GlassRenderer : IDisposable
     /// </summary>
     public void InvalidateBackdropCache() => _haveCache = false;
 
+    // ---- Mouse hit-testing forwarders (target px == client px) ----------------
+    // The host calls these on mouse events; they feed the overlay the geometry it drew with this
+    // frame so hit regions can't drift from what's on screen.
+
+    // Base single-line pill height in px (rounded), used for all overlay sizing/hit-testing so it
+    // stays constant as the glass pill grows taller for a wrapped query.
+    private int PillBaseHpx => (int)MathF.Round(_pillBaseHeightPx > 0 ? _pillBaseHeightPx
+                                                : (_pillHeightPx > 0 ? _pillHeightPx : _height));
+    private int PillWpx => (int)MathF.Round(_pillWidthPx > 0 ? _pillWidthPx : _width);
+
+    /// <summary>Insertion index in the query field under (x,y) target px, or null if not on it.</summary>
+    public int? HitTestQuery(float x, float y)
+        => _overlay?.HitTestQuery(x, y, PillWpx, PillBaseHpx, _queryText, _pillLeftPx, _pillTopPx);
+
+    /// <summary>(row, insertion index) in the answer rows under (x,y) target px, or null.</summary>
+    public (int row, int index)? HitTestAnswer(float x, float y)
+        => _overlay?.HitTestAnswer(x, y, PillWpx, PillBaseHpx,
+            _answerRows, _pillLeftPx, _rowsTopPx);
+
+    /// <summary>
+    /// Total pill height (target px) the query needs at the current pill width — used by the host to
+    /// grow the pill downward as the query wraps onto new lines. Returns the base height before the
+    /// overlay's formats exist or for empty text.
+    /// </summary>
+    public float MeasureQueryPillHeightPx(string text, int pillWidth, int baseHeight)
+        => _overlay?.MeasureQueryPillHeight(text, pillWidth, baseHeight) ?? baseHeight;
+
+    /// <summary>
+    /// Query caret index one wrapped line above/below its current line (Up/Down arrow nav). Returns
+    /// the input index unchanged when the overlay isn't ready.
+    /// </summary>
+    public int CaretIndexForQueryLineMove(string text, int pillWidth, int baseHeight, int caretIndex, bool down)
+        => _overlay?.CaretIndexForLineMove(text, pillWidth, baseHeight, caretIndex, down) ?? caretIndex;
+
+    /// <summary>
+    /// Wrapped-content height (target px) the given answer rows occupy at the given pill size — used
+    /// by the host to grow the answer card to fit its content. Returns 0 before the overlay's text
+    /// formats exist (first frame), letting the host fall back to a compact panel.
+    /// </summary>
+    public float MeasureAnswerContentHeightPx(IReadOnlyList<RenderRow> rows, int pillWidth, int pillHeight)
+        => _overlay?.MeasureAnswerContentHeight(rows, pillWidth, pillHeight) ?? 0f;
+
+    /// <summary>(settings field, insertion index) under (x,y) target px, or null. The masked API key
+    /// is passed so indices map to the dots the overlay drew.</summary>
+    public (SettingsField field, int index)? HitTestSettingsText(float x, float y, string baseUrl, string apiKeyMasked)
+    {
+        (float l, float t, float w, float h) = CardRectPx;
+        if (w <= 1f || h <= 1f) return null;
+        return _overlay?.HitTestSettingsText(x, y, SettingsPillHeightPx, l, t, w, h, baseUrl, apiKeyMasked);
+    }
+
     public void Dispose()
     {
         _backdrop?.Dispose();
@@ -1203,6 +1404,10 @@ internal sealed class GlassRenderer : IDisposable
         _monitorCacheTex?.Dispose();
         _saturation?.Dispose();
         _blur?.Dispose();
+        _dismissBlur?.Dispose();
+        _composeTarget?.Dispose();
+        _composeRtv?.Dispose();
+        _composeTex?.Dispose();
         _sampler?.Dispose();
         _glassStaging?.Dispose();
         _cropStaging?.Dispose();
