@@ -1338,6 +1338,9 @@ internal sealed class CompositorHost : IDisposable
         bool answerLayout = st == SpotlightState.Answered || st == SpotlightState.Streaming || st == SpotlightState.Error;
         if (answerLayout && _glassRenderer is not null)
         {
+            // Title reserved at _pillWidth (base pill width), consistent with the answer-rows
+            // reservation above. When the panel expands, DrawCardTitle measures at the wider card
+            // width — so this slightly OVER-reserves (extra bottom slack) but never under-reserves.
             float titleH = _glassRenderer.MeasureCardTitleHeightPx(_viewModel.Question, _pillWidth, _pillHeight);
             if (titleH > 0f)
                 topInset = _pillHeight * ForegroundOverlay.TitleTopFrac + titleH + _pillHeight * 0.10f;

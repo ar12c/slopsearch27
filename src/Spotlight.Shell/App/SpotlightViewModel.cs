@@ -117,8 +117,9 @@ internal sealed class SpotlightViewModel
     public SpotlightState State { get; private set; } = SpotlightState.Idle;
 
     /// <summary>The most recently submitted query (routed form), shown as the bold title at the
-    /// top of the answer card in the Looking/Streaming/Answered/Error states. Empty in Idle.
-    /// Set on a successful Submit; cleared by <see cref="Reset"/>. Read on the message thread.</summary>
+    /// top of the answer card in the Answered/Streaming/Error states. Empty in Idle.
+    /// Set at Submit (so it is populated before the morph, while Looking is still active);
+    /// cleared by <see cref="Reset"/>. Read on the message thread.</summary>
     public string Question { get; private set; } = string.Empty;
 
     /// <summary>The ordered answer rows: classified for Markdown and with ``` fence-delimiter
@@ -152,8 +153,9 @@ internal sealed class SpotlightViewModel
             return; // defensive: whitespace already filtered above
         }
 
-        // The submitted query becomes the card title (shown in Looking/Streaming/Answered/Error).
-        // Set before the validation branch so the title is present even on the missing-key error.
+        // The submitted query becomes the card title (displayed in Answered/Streaming/Error).
+        // Set here — before the validation branch — so the title is populated while Looking is
+        // still active (the morph runs on the transition out of Looking, not into it).
         Question = query;
 
         SettingsModel settings = _settingsLoader();

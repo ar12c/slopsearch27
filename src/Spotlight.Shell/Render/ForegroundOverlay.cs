@@ -295,6 +295,11 @@ internal sealed class ForegroundOverlay : IDisposable
     // without limit as the final row's text streams in.
     private readonly Dictionary<string, float> _rowHeightCache = new();
 
+    // Single-entry memo for MeasureCardTitleHeight: key = "pillH|wrapW|title", value = measured px.
+    // The title only changes on Submit and wrapW/pillH are stable per-frame, so hit-rate is ~100%.
+    private string? _titleHeightKey;
+    private float   _titleHeightVal;
+
     // Answer-card text padding as a fraction of pill height. Used for the LEFT inset (here) AND the
     // TOP inset (GlassRenderer._rowsTopPx references this same constant) so the answer text sits with
     // equal padding from the card's top and left edges. The right inset uses it too → symmetric
@@ -1613,8 +1618,12 @@ internal sealed class ForegroundOverlay : IDisposable
         EnsureFormats(pillHeight);
         if (_titleFormat is null) return 0f;
         float wrapW = TitleWrapWidth(cardWidth, pillHeight);
+        string key = $"{pillHeight}|{wrapW:F1}|{title}";
+        if (key == _titleHeightKey) return _titleHeightVal;
         using IDWriteTextLayout layout = _dwriteFactory.CreateTextLayout(title, _titleFormat, wrapW, 100000f);
-        return layout.Metrics.Height;
+        _titleHeightKey = key;
+        _titleHeightVal = layout.Metrics.Height;
+        return _titleHeightVal;
     }
 
     /// <summary>
