@@ -224,8 +224,8 @@ internal sealed class ForegroundOverlay : IDisposable
     // All sizes are tunable — they are expressed as pill-height fractions so they scale
     // with the looking pill, which is smaller than the answer card.
     private IDWriteTextFormat? _lookingFormat;          // "Looking into it…" label
-    private D2D.ID2D1SolidColorBrush? _spinnerTrackBrush; // faint full-ring track
-    private D2D.ID2D1SolidColorBrush? _spinnerArcBrush;   // bright leading arc
+    private D2D.ID2D1SolidColorBrush? _orbGlowBrush;  // faint wide glow halo around each orb
+    private D2D.ID2D1SolidColorBrush? _orbCoreBrush;  // bright filled core of each orb
     private D2D.ID2D1SolidColorBrush? _lookingLabelBrush; // label text
 
     // ---- Task 8: settings panel brushes -------------------------------------
@@ -375,10 +375,10 @@ internal sealed class ForegroundOverlay : IDisposable
         _codeBlockBgBrush = ctx.CreateSolidColorBrush(new Color4(1.0f, 1.0f, 1.0f, 0.06f)); // tunable
         _quoteBarBrush    = ctx.CreateSolidColorBrush(new Color4(0.62f, 0.68f, 0.86f, 0.55f)); // tunable
 
-        // Task 5 — "Looking into it…" spinner brushes (opacity tuned per-draw from lookAlpha).
-        // Track: white at 25% opacity. Arc: full white (opacity applied per-draw). Label: white at 86%.
-        _spinnerTrackBrush  = ctx.CreateSolidColorBrush(new Color4(1.0f, 1.0f, 1.0f, 0.25f));
-        _spinnerArcBrush    = ctx.CreateSolidColorBrush(new Color4(1.0f, 1.0f, 1.0f, 1.0f));
+        // Task 5 — orb cluster brushes (opacity tuned per-draw from lookAlpha).
+        // Glow: white at 25% base opacity (wide halo). Core: full white (opacity applied per-draw). Label: white at 86%.
+        _orbGlowBrush  = ctx.CreateSolidColorBrush(new Color4(1.0f, 1.0f, 1.0f, 0.25f));
+        _orbCoreBrush  = ctx.CreateSolidColorBrush(new Color4(1.0f, 1.0f, 1.0f, 1.0f));
         _lookingLabelBrush  = ctx.CreateSolidColorBrush(new Color4(1.0f, 1.0f, 1.0f, 0.86f));
 
         // Task 8 — settings panel brushes (all tunable; chosen to read over the dark glass).
@@ -1507,8 +1507,8 @@ internal sealed class ForegroundOverlay : IDisposable
         Span<OrbState> orbs = stackalloc OrbState[OrbLoader.OrbCount];
         OrbLoader.Compute(elapsedSeconds, clusterRadius, orbs);
 
-        float prevCoreOp  = _spinnerArcBrush!.Opacity;
-        float prevGlowOp  = _spinnerTrackBrush!.Opacity;
+        float prevCoreOp  = _orbCoreBrush!.Opacity;
+        float prevGlowOp  = _orbGlowBrush!.Opacity;
         float prevLabelOp = _lookingLabelBrush!.Opacity;
         try
         {
@@ -1519,11 +1519,11 @@ internal sealed class ForegroundOverlay : IDisposable
                 float cy = stageCy + s.Y;
                 float r  = orbBaseRadius * s.Scale;
 
-                _spinnerTrackBrush.Opacity = 0.35f * s.Brightness * lookAlpha;
-                ctx.FillEllipse(new D2D.Ellipse(new System.Numerics.Vector2(cx, cy), r * 2.4f, r * 2.4f), _spinnerTrackBrush);
+                _orbGlowBrush.Opacity = 0.35f * s.Brightness * lookAlpha; // tunable
+                ctx.FillEllipse(new D2D.Ellipse(new System.Numerics.Vector2(cx, cy), r * 2.4f, r * 2.4f), _orbGlowBrush); // tunable
 
-                _spinnerArcBrush.Opacity = s.Brightness * lookAlpha;
-                ctx.FillEllipse(new D2D.Ellipse(new System.Numerics.Vector2(cx, cy), r, r), _spinnerArcBrush);
+                _orbCoreBrush.Opacity = s.Brightness * lookAlpha;
+                ctx.FillEllipse(new D2D.Ellipse(new System.Numerics.Vector2(cx, cy), r, r), _orbCoreBrush);
             }
 
             _lookingLabelBrush.Opacity = 0.86f * lookAlpha;
@@ -1532,8 +1532,8 @@ internal sealed class ForegroundOverlay : IDisposable
         }
         finally
         {
-            _spinnerArcBrush.Opacity   = prevCoreOp;
-            _spinnerTrackBrush.Opacity = prevGlowOp;
+            _orbCoreBrush.Opacity   = prevCoreOp;
+            _orbGlowBrush.Opacity   = prevGlowOp;
             _lookingLabelBrush.Opacity = prevLabelOp;
         }
     }
@@ -1978,8 +1978,8 @@ internal sealed class ForegroundOverlay : IDisposable
         _settingsLabelFormat?.Dispose();
         _gearFormat?.Dispose();
         _lookingLabelBrush?.Dispose();
-        _spinnerArcBrush?.Dispose();
-        _spinnerTrackBrush?.Dispose();
+        _orbCoreBrush?.Dispose();
+        _orbGlowBrush?.Dispose();
         _lookingFormat?.Dispose();
         _citationBrush?.Dispose();
         _errorBrush?.Dispose();
