@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using Spotlight.Core.Ai;
+using Spotlight.Core.Markdown;
 using Spotlight.Core.Models;
 using Spotlight.Core.Routing;
 using Spotlight.Core.Settings;
@@ -36,11 +37,12 @@ internal sealed class AnswerRow
         _text = text;
         IsError = isError;
         IsCitation = isCitation;
+        Display = text;
     }
 
     private string _text;
 
-    /// <summary>The row's current text (tokens are appended in place while streaming).</summary>
+    /// <summary>The row's current RAW text (tokens are appended in place while streaming).</summary>
     public string Text => _text;
 
     /// <summary>Red-tinted error row (renderer colours it). </summary>
@@ -48,6 +50,15 @@ internal sealed class AnswerRow
 
     /// <summary>Dimmed citation-chip row (renderer dims it).</summary>
     public bool IsCitation { get; }
+
+    /// <summary>Markdown block kind, set by the view model after classifying <see cref="Text"/>.</summary>
+    public Spotlight.Core.Markdown.MarkdownBlock Block { get; internal set; } = Spotlight.Core.Markdown.MarkdownBlock.Paragraph;
+
+    /// <summary>Display text with block markers stripped (falls back to <see cref="Text"/>).</summary>
+    public string Display { get; internal set; }
+
+    /// <summary>List number for <see cref="Spotlight.Core.Markdown.MarkdownBlock.Ordered"/> rows; else 0.</summary>
+    public int OrderedNumber { get; internal set; }
 
     internal void Append(string s) => _text += s;
 }
@@ -80,7 +91,10 @@ internal sealed class SpotlightViewModel
     private sealed record GenEvent(AiStreamEvent Event, int Generation);
 
     // Rows + state are owned by the message thread (mutated only in Submit/Cancel/Drain).
+    // _rows is the RAW accumulation (tokens appended in place). _displayRows is the classified,
+    // fence-delimiter-filtered view rebuilt at the end of each Drain and exposed via Rows.
     private readonly List<AnswerRow> _rows = new();
+    private readonly List<AnswerRow> _displayRows = new();
 
     private CancellationTokenSource? _cts;
     // The generation a streaming task belongs to. Drain ignores events whose generation is
@@ -102,8 +116,15 @@ internal sealed class SpotlightViewModel
     /// <summary>Current UI state. Read on the message thread (render path).</summary>
     public SpotlightState State { get; private set; } = SpotlightState.Idle;
 
-    /// <summary>The ordered answer rows. Read-only snapshot for the renderer (message thread).</summary>
-    public IReadOnlyList<AnswerRow> Rows => _rows;
+    /// <summary>The most recently submitted query (routed form), shown as the bold title at the
+    /// top of the answer card in the Looking/Streaming/Answered/Error states. Empty in Idle.
+    /// Set on a successful Submit; cleared by <see cref="Reset"/>. Read on the message thread.</summary>
+    public string Question { get; private set; } = string.Empty;
+
+    /// <summary>The ordered answer rows: classified for Markdown and with ``` fence-delimiter
+    /// lines filtered out. Read-only snapshot for the renderer (message thread). Rebuilt by
+    /// <see cref="Drain"/> from the raw <see cref="_rows"/> accumulation.</summary>
+    public IReadOnlyList<AnswerRow> Rows => _displayRows;
 
     /// <summary>
     /// Handle Enter. Routes the query, validates settings, and starts a background stream.
@@ -117,6 +138,7 @@ internal sealed class SpotlightViewModel
         // Cancel any in-flight stream and reset the answer for the new query.
         CancelInternal();
         _rows.Clear();
+        _displayRows.Clear();
         DrainQueueNonApplying(); // discard any stragglers from the previous generation
 
         string query;
@@ -130,6 +152,10 @@ internal sealed class SpotlightViewModel
             return; // defensive: whitespace already filtered above
         }
 
+        // The submitted query becomes the card title (shown in Looking/Streaming/Answered/Error).
+        // Set before the validation branch so the title is present even on the missing-key error.
+        Question = query;
+
         SettingsModel settings = _settingsLoader();
 
         // Validate before streaming. A missing/invalid key is the common case — surface it
@@ -138,6 +164,7 @@ internal sealed class SpotlightViewModel
         {
             State = SpotlightState.Error;
             _rows.Add(new AnswerRow("Add your API key in settings", isError: true));
+            RebuildDisplayRows(); // surface the error row now (no Drain runs before this Submit returns)
             if (RequestOpenSettings is not null)
                 RequestOpenSettings.Invoke();
             else
@@ -197,6 +224,44 @@ internal sealed class SpotlightViewModel
             if (ev.Generation != _generation)
                 continue; // stale event from a cancelled/superseded stream — drop it.
             Apply(ev.Event);
+        }
+
+        // Rows accumulate token-by-token, so (re)classify the whole answer each Drain. Answers
+        // are short, so the full walk is cheap and keeps classification trivially idempotent.
+        RebuildDisplayRows();
+    }
+
+    /// <summary>
+    /// Rebuilds <see cref="_displayRows"/> (the rendered view) from the raw <see cref="_rows"/>
+    /// accumulation. Streamed rows are classified via <see cref="MarkdownParser.ClassifyLine"/>
+    /// while carrying ``` fenced-code state; fence-delimiter lines are dropped so they never
+    /// render (the fence state still toggles, so lines between fences classify as CodeBlock).
+    /// Citation/error rows are not Markdown: they pass through unclassified (Block=Paragraph,
+    /// Display=Text). Runs on the message thread (only caller is <see cref="Drain"/>).
+    /// </summary>
+    private void RebuildDisplayRows()
+    {
+        _displayRows.Clear();
+        bool insideFence = false;
+        foreach (AnswerRow row in _rows)
+        {
+            if (row.IsCitation || row.IsError)
+            {
+                // Not Markdown — leave Block=Paragraph and Display=Text untouched.
+                _displayRows.Add(row);
+                continue;
+            }
+
+            ClassifiedLine classified = MarkdownParser.ClassifyLine(row.Text, ref insideFence);
+            row.Block = classified.Block;
+            row.Display = classified.Display;
+            row.OrderedNumber = classified.OrderedNumber;
+
+            // Drop the ``` delimiter line itself — it toggled insideFence above but must not show.
+            if (classified.IsFenceDelimiter)
+                continue;
+
+            _displayRows.Add(row);
         }
     }
 
@@ -287,7 +352,9 @@ internal sealed class SpotlightViewModel
     {
         CancelInternal();
         _rows.Clear();
+        _displayRows.Clear();
         DrainQueueNonApplying(); // drop any events from the just-cancelled generation
+        Question = string.Empty;
         State = SpotlightState.Idle;
     }
 
