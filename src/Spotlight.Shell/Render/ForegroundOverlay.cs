@@ -242,10 +242,10 @@ internal sealed class ForegroundOverlay : IDisposable
     // supported Windows; DirectWrite substitutes a mono fallback if it were ever absent.
     private const string MonoFontFamily = "Consolas";
 
-    // ---- Task 5: "Looking into it…" spinner + label (crossfades out as LookToAnswer→1) -----
-    // Spinner: ~15px diameter ring, 2px stroke.
-    //   Track  — faint full circle: rgba(255,255,255,.25)
-    //   Arc    — bright leading arc (~110°): #fff
+    // ---- Task 5: "Looking into it…" orb cluster + label (crossfades out as LookToAnswer→1) -----
+    // Orb cluster: 6 orbs driven by OrbLoader.Compute from elapsed seconds.
+    //   _orbGlowBrush — faint wide glow halo painted behind each orb
+    //   _orbCoreBrush — bright filled core of each orb
     // Label:  ~14.5px Segoe UI, rgba(255,255,255,.86), single line, no wrap.
     // All sizes are tunable — they are expressed as pill-height fractions so they scale
     // with the looking pill, which is smaller than the answer card.

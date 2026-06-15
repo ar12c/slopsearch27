@@ -123,10 +123,10 @@ internal sealed class GlassRenderer : IDisposable
     private bool _drawnOnce;
     private long _presentCount;
 
-    // ---- Task 5: spinner clock -----------------------------------------------
+    // ---- Task 5: loading-animation clock -------------------------------------
     // Started once at construction; never reset. Each frame we read Elapsed.TotalSeconds
-    // and compute angle = seconds * 514° mod 360°, matching the CSS reference (360°/0.7s).
-    // Using a Stopwatch field avoids any per-frame allocation.
+    // and pass the value to OrbLoader.Compute (via DrawLookingContent) to drive the
+    // 6-orb cluster swap animation. Deterministic, allocation-free per frame.
     private readonly Stopwatch _spinClock = Stopwatch.StartNew();
 
     // ---- Tunables (cbuffer Params; defaults per the Liquid Glass brief) -------
