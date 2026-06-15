@@ -1,7 +1,10 @@
 namespace Spotlight.Core.Animation;
 
-/// <summary>One orb's rendered state at an instant, in a stage centered at (0,0). X/Y are px
-/// offsets from the cluster center; Scale multiplies the orb's base radius; Brightness is 0..1.</summary>
+/// <summary>
+/// One orb's rendered state at an instant, in a stage centered at (0,0).
+/// X/Y are px offsets from the cluster center; Scale multiplies the orb's base radius;
+/// Brightness is 0..1.
+/// </summary>
 public readonly record struct OrbState(float X, float Y, float Scale, float Brightness);
 
 /// <summary>
@@ -19,6 +22,13 @@ public static class OrbLoader
     public const float ActiveScale = 1.8f;
     public const float RestBrightness = 0.45f;
     public const float ActiveBrightness = 1f;
+
+    // Phase fractions of SwapCycleSeconds (12s): OutStart ≈ 1.2s hold, OutEnd ≈ 2.88s,
+    // BackStart ≈ 6.72s, BackEnd ≈ 8.4s.  OutEnd−OutStart = BackEnd−BackStart = 0.14 (ramp width).
+    private const double OutStart  = 0.10;   // hold ends, ramp-out begins
+    private const double OutEnd    = 0.24;   // ramp-out ends, far hold begins
+    private const double BackStart = 0.56;   // far hold ends, ramp-back begins
+    private const double BackEnd   = 0.70;   // ramp-back ends, home hold begins
 
     /// <summary>Fills <paramref name="into"/> (length must be >= OrbCount) with the 6 orb states
     /// at <paramref name="elapsedSeconds"/>, for a cluster of the given <paramref name="radius"/> px.</summary>
@@ -55,16 +65,16 @@ public static class OrbLoader
     /// the start end, ramps across to -1, holds, ramps back to +1.</summary>
     internal static double Env(double u)
     {
-        if (u < 0.10) return 1.0;
-        if (u < 0.24) return Lerp(1.0, -1.0, (u - 0.10) / 0.14);
-        if (u < 0.56) return -1.0;
-        if (u < 0.70) return Lerp(-1.0, 1.0, (u - 0.56) / 0.14);
+        if (u < OutStart)  return 1.0;
+        if (u < OutEnd)    return Lerp(1.0, -1.0, (u - OutStart) / (OutEnd - OutStart));
+        if (u < BackStart) return -1.0;
+        if (u < BackEnd)   return Lerp(-1.0, 1.0, (u - BackStart) / (BackEnd - BackStart));
         return 1.0;
     }
 
     /// <summary>Crossing activity in [0,1] — a triangular pulse during each of the two crossings.</summary>
     internal static double Activity(double u)
-        => Math.Max(Window(u, 0.10, 0.24), Window(u, 0.56, 0.70));
+        => Math.Max(Window(u, OutStart, OutEnd), Window(u, BackStart, BackEnd));
 
     private static double Window(double u, double lo, double hi)
     {

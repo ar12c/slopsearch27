@@ -12,9 +12,14 @@ public class OrbLoaderTests
     [Fact]
     public void Compute_FillsSixOrbs()
     {
+        // At a non-trivial time Compute must actually write all six slots — none may remain
+        // at the default(OrbState) value of (0,0,0,0).  Scale is always >= RestScale > 0, so
+        // Scale == 0 is the clearest sentinel for "slot was never written".
         var orbs = new OrbState[OrbLoader.OrbCount];
-        OrbLoader.Compute(0.0, Radius, orbs);
-        Assert.Equal(OrbLoader.OrbCount, orbs.Length);
+        OrbLoader.Compute(5.73, Radius, orbs);
+        for (int i = 0; i < OrbLoader.OrbCount; i++)
+            Assert.True(orbs[i].Scale >= OrbLoader.RestScale - 1e-3f,
+                $"Orb {i} has default scale ({orbs[i].Scale}); Compute did not write it.");
     }
 
     [Fact]
@@ -189,7 +194,30 @@ public class OrbLoaderTests
         Assert.InRange(orbs[0].Brightness, OrbLoader.ActiveBrightness - 1e-3f, OrbLoader.ActiveBrightness + 1e-3f);
     }
 
-    // ---- 7. Larger span is fine (extra slots untouched) --------------------
+    // ---- 7. Env breakpoint continuity (indirect via Compute) ----------------
+
+    // At each phase boundary (u = OutStart=0.10, OutEnd=0.24, BackStart=0.56, BackEnd=0.70)
+    // Env returns exactly ±1, so |frac| = 1 and orb[0] sits exactly at the cluster radius.
+    // Activity is 0 at these endpoints, so the orb is also at rest scale/brightness.
+    [Theory]
+    [InlineData(0.10)]  // home hold ends — Env → +1.0
+    [InlineData(0.24)]  // ramp-out ends  — Env → -1.0
+    [InlineData(0.56)]  // far hold ends  — Env → -1.0
+    [InlineData(0.70)]  // ramp-back ends — Env → +1.0
+    public void Compute_AtBreakpointU_Orb0_IsAtFullRadius_AndAtRest(double u)
+    {
+        // orb[0]: pair=0, lead, delay=0 => t = u * SwapCycleSeconds maps u directly
+        double t = u * OrbLoader.SwapCycleSeconds;
+        var orbs = new OrbState[OrbLoader.OrbCount];
+        OrbLoader.Compute(t, Radius, orbs);
+
+        float dist = MathF.Sqrt(orbs[0].X * orbs[0].X + orbs[0].Y * orbs[0].Y);
+        Assert.InRange(dist, Radius - PosTol, Radius + PosTol);
+        Assert.InRange(orbs[0].Scale,      OrbLoader.RestScale - 1e-3f,      OrbLoader.RestScale + 1e-3f);
+        Assert.InRange(orbs[0].Brightness, OrbLoader.RestBrightness - 1e-3f, OrbLoader.RestBrightness + 1e-3f);
+    }
+
+    // ---- 8. Larger span is fine (extra slots untouched) --------------------
 
     [Fact]
     public void Compute_LargerSpan_WritesFirstSixSlots()
