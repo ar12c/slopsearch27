@@ -1,5 +1,4 @@
 using System.Net;
-using System.Text;
 using Spotlight.Core.Ai;
 using Spotlight.Core.Models;
 
@@ -7,33 +6,6 @@ namespace Spotlight.Core.Tests;
 
 public class AiClientTests
 {
-    private sealed class RecordingHandler : HttpMessageHandler
-    {
-        private readonly HttpStatusCode _status;
-        private readonly string _body;
-        public HttpRequestMessage? Request { get; private set; }
-        public string? RequestBody { get; private set; }
-
-        public RecordingHandler(HttpStatusCode status, string body)
-        {
-            _status = status;
-            _body = body;
-        }
-
-        protected override async Task<HttpResponseMessage> SendAsync(
-            HttpRequestMessage request, CancellationToken cancellationToken)
-        {
-            Request = request;
-            if (request.Content is not null)
-                RequestBody = await request.Content.ReadAsStringAsync(cancellationToken);
-
-            return new HttpResponseMessage(_status)
-            {
-                Content = new StringContent(_body, Encoding.UTF8, "text/event-stream"),
-            };
-        }
-    }
-
     private static readonly AiEndpoint Endpoint =
         new("https://api.example.com/v1/", "test-model", "KEY");
 

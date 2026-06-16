@@ -1,5 +1,4 @@
 using System.Net;
-using System.Text;
 using System.Text.Json;
 using Spotlight.Core.Ai;
 using Spotlight.Core.Models;
@@ -145,34 +144,37 @@ public class AiAttachmentTests
             AiAttachment.FromTextFile("f.txt", "text/plain", null!));
     }
 
+    [Fact]
+    public void FromImage_EmptyFileName_Throws()
+    {
+        Assert.Throws<ArgumentException>(() =>
+            AiAttachment.FromImage("", "image/png", new byte[] { 1 }));
+    }
+
+    [Fact]
+    public void FromImage_EmptyMimeType_Throws()
+    {
+        Assert.Throws<ArgumentException>(() =>
+            AiAttachment.FromImage("f.png", "", new byte[] { 1 }));
+    }
+
+    [Fact]
+    public void FromTextFile_EmptyFileName_Throws()
+    {
+        Assert.Throws<ArgumentException>(() =>
+            AiAttachment.FromTextFile("", "text/plain", "content"));
+    }
+
+    [Fact]
+    public void FromTextFile_EmptyMimeType_Throws()
+    {
+        Assert.Throws<ArgumentException>(() =>
+            AiAttachment.FromTextFile("f.txt", "", "content"));
+    }
+
     // -----------------------------------------------------------------------
     // Shared handler for the StreamAsync multimodal tests below
     // -----------------------------------------------------------------------
-
-    private sealed class RecordingHandler : HttpMessageHandler
-    {
-        private readonly HttpStatusCode _status;
-        private readonly string _body;
-        public string? RequestBody { get; private set; }
-
-        public RecordingHandler(HttpStatusCode status, string body)
-        {
-            _status = status;
-            _body = body;
-        }
-
-        protected override async Task<HttpResponseMessage> SendAsync(
-            HttpRequestMessage request, CancellationToken cancellationToken)
-        {
-            if (request.Content is not null)
-                RequestBody = await request.Content.ReadAsStringAsync(cancellationToken);
-
-            return new HttpResponseMessage(_status)
-            {
-                Content = new StringContent(_body, Encoding.UTF8, "text/event-stream"),
-            };
-        }
-    }
 
     private static readonly AiEndpoint Endpoint =
         new("https://api.example.com/v1/", "test-model", "KEY");

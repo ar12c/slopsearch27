@@ -77,12 +77,15 @@ public sealed class AiAttachment
     /// <param name="mimeType">MIME type, e.g. <c>image/jpeg</c>.</param>
     /// <param name="imageBytes">Raw binary content of the image.</param>
     /// <exception cref="ArgumentNullException">
-    /// Thrown when any parameter is null.
+    /// Thrown when <paramref name="imageBytes"/> is null.
+    /// </exception>
+    /// <exception cref="ArgumentException">
+    /// Thrown when <paramref name="fileName"/> or <paramref name="mimeType"/> is null or empty.
     /// </exception>
     public static AiAttachment FromImage(string fileName, string mimeType, byte[] imageBytes)
     {
-        ArgumentNullException.ThrowIfNull(fileName);
-        ArgumentNullException.ThrowIfNull(mimeType);
+        ArgumentException.ThrowIfNullOrEmpty(fileName);
+        ArgumentException.ThrowIfNullOrEmpty(mimeType);
         ArgumentNullException.ThrowIfNull(imageBytes);
         return new AiAttachment(AiAttachmentKind.Image, fileName, mimeType, imageBytes, null);
     }
@@ -94,12 +97,15 @@ public sealed class AiAttachment
     /// <param name="mimeType">MIME type, e.g. <c>text/plain</c>.</param>
     /// <param name="textContent">Decoded text content of the file.</param>
     /// <exception cref="ArgumentNullException">
-    /// Thrown when any parameter is null.
+    /// Thrown when <paramref name="textContent"/> is null.
+    /// </exception>
+    /// <exception cref="ArgumentException">
+    /// Thrown when <paramref name="fileName"/> or <paramref name="mimeType"/> is null or empty.
     /// </exception>
     public static AiAttachment FromTextFile(string fileName, string mimeType, string textContent)
     {
-        ArgumentNullException.ThrowIfNull(fileName);
-        ArgumentNullException.ThrowIfNull(mimeType);
+        ArgumentException.ThrowIfNullOrEmpty(fileName);
+        ArgumentException.ThrowIfNullOrEmpty(mimeType);
         ArgumentNullException.ThrowIfNull(textContent);
         return new AiAttachment(AiAttachmentKind.TextFile, fileName, mimeType, null, textContent);
     }
