@@ -133,7 +133,7 @@ internal sealed class GlassRenderer : IDisposable
     public float CornerRadiusMax = 9999f; // no cap; corner radius is always height/2 -> full capsule
     public float CornerN = 2.0f;          // 2 = true circular corners -> capsule (circle + rectangle)
     public float EdgeRadius = 36f;        // rounded-edge fillet radius (px): the flat top ROUNDS OVER to the rim over this radius. Auto-clamped to half the short side, so a big value = a fully rounded glass cross-section (capsule/rod)
-    public float DispStrength = 75f;      // refraction strength: how far (px) the Snell-bent ray walks across the glass thickness — higher = thicker glass / stronger edge wrap
+    public float DispStrength = 50f;      // refraction strength: how far (px) the Snell-bent ray walks across the glass thickness — higher = thicker glass / stronger edge wrap
     public float ChromaSpread = 0.22f;    // per-channel dispersion at the rim (prismatic refraction fringe)
     public float SpecStrength = 0.0f;     // unused — no reflection
     public float SpecPower = 26f;         // unused
@@ -631,14 +631,14 @@ internal sealed class GlassRenderer : IDisposable
     {
         var ctx = _d2dContext!;
 
-        _blur = new D2DEffects.GaussianBlur(ctx) { StandardDeviation = 5f };
+        _blur = new D2DEffects.GaussianBlur(ctx) { StandardDeviation = 1f };
         _saturation = new D2DEffects.Saturation(ctx) { Value = 1.5f };
 
         // chain: _cropTarget -> blur -> saturation -> (drawn into _blurTex)
         _blur.SetInput(0, _cropTarget, true);
         _saturation.SetInput(0, _blur.Output, true);
 
-        Log("Effect graph built (blur σ=12, saturation 1.4; output -> _blurTex).");
+        Log("Effect graph built (backdrop blur σ=1, saturation 1.5; output -> _blurTex).");
     }
 
     /// <summary>

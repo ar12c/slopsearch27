@@ -294,6 +294,7 @@ internal sealed class SpotlightViewModel
                 break;
 
             case AiStreamEventKind.Error:
+                Log($"stream error: {ev.Error ?? "(null)"}");
                 _rows.Add(new AnswerRow(ev.Error ?? "Something went wrong.", isError: true));
                 State = SpotlightState.Error;
                 break;

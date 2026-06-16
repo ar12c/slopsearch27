@@ -859,6 +859,10 @@ internal sealed class CompositorHost : IDisposable
 
         _glassRenderer?.RenderFrame(_inputField.Text, _inputField.CaretIndex, _renderRows,
             _inputField.SelectionStart, _inputField.SelectionEnd, _answerSel);
+
+        // Shape the window to the visible bar (+ card) so clicks on the transparent area around it
+        // fall through to the apps behind. Done after geometry is finalized for this frame.
+        UpdateWindowRegion();
     }
 
     /// <summary>
@@ -1706,6 +1710,79 @@ internal sealed class CompositorHost : IDisposable
         return Win32.DefWindowProc(hWnd, msg, wParam, lParam);
     }
 
+    // Window-region (click-through) state. The region is re-applied only when the geometry
+    // signature changes, so an idle (static) overlay never re-issues SetWindowRgn.
+    private int _lastRgnSig;       // hash of the last applied geometry (0 = none applied yet)
+    private bool _hasRegion;       // whether a non-null region is currently applied to the window
+
+    /// <summary>
+    /// Constrains the window to the visible bar (+ answer/settings card) via <see cref="Win32.SetWindowRgn"/>,
+    /// so the transparent area around it is genuinely click-through (a DirectComposition window is not
+    /// layered, so HTTRANSPARENT alone does NOT pass clicks to the apps behind — the region does).
+    /// Coordinates are window-local px (WS_POPUP, so window origin == client/target origin). Re-applied
+    /// only when the geometry changes; dropped entirely during the open-pop so the scaled glass isn't clipped.
+    /// </summary>
+    private void UpdateWindowRegion()
+    {
+        if (_hwnd == IntPtr.Zero)
+            return;
+
+        // While the open-pop SCALE runs, the glass is drawn LARGER than its settled geometry (scaled
+        // about the pill centre in the shader); a tight region would clip it. Drop the region (full
+        // window) for that ~0.34s — the user just summoned the overlay and isn't clicking behind it —
+        // then restore the tight region the moment the pop settles.
+        if (_opening)
+        {
+            if (_hasRegion)
+            {
+                Win32.SetWindowRgn(_hwnd, IntPtr.Zero, true);
+                _hasRegion = false;
+                _lastRgnSig = 0;
+            }
+            return;
+        }
+
+        // A few px of slack so the squircle glass edge (fuller than the region's elliptical corner)
+        // is never clipped. The slack is a harmless non-interactive band, not a click blocker.
+        const int Inflate = 6;
+
+        int curH = (int)MathF.Round(_curPillHeight);
+        int pillLeft   = _margin - Inflate;
+        int pillTop    = _margin - Inflate;
+        int pillRight  = _margin + _pillWidth + Inflate;   // CreateRoundRectRgn right/bottom are exclusive
+        int pillBottom = _margin + curH + Inflate;
+        int pillEllipse = Math.Min(_pillWidth + Inflate * 2, curH + Inflate * 2); // capsule ends
+
+        (float cl, float ct, float cw, float chh) = _glassRenderer?.CardRectPx ?? default;
+        bool hasCard = _glassRenderer is not null && cw > 1f && chh > 1f;
+
+        // Skip the call when nothing moved (idle is static): pill bottom/right + card rect + corner.
+        int sig = HashCode.Combine(pillBottom, pillRight, hasCard,
+            (int)cl, (int)ct, (int)cw, (int)(chh + _curCornerR));
+        if (_hasRegion && sig == _lastRgnSig)
+            return;
+
+        IntPtr rgn = Win32.CreateRoundRectRgn(pillLeft, pillTop, pillRight, pillBottom, pillEllipse, pillEllipse);
+        if (hasCard)
+        {
+            int cardEllipse = (int)MathF.Round(_curCornerR * 2f) + Inflate * 2;
+            IntPtr cardRgn = Win32.CreateRoundRectRgn(
+                (int)cl - Inflate, (int)ct - Inflate,
+                (int)(cl + cw) + Inflate, (int)(ct + chh) + Inflate,
+                cardEllipse, cardEllipse);
+            IntPtr combined = Win32.CreateRectRgn(0, 0, 0, 0);
+            Win32.CombineRgn(combined, rgn, cardRgn, Win32.RGN_OR);
+            Win32.DeleteObject(rgn);
+            Win32.DeleteObject(cardRgn);
+            rgn = combined;
+        }
+
+        // SetWindowRgn takes ownership of the region handle on success — do not delete it afterwards.
+        Win32.SetWindowRgn(_hwnd, rgn, true);
+        _hasRegion = true;
+        _lastRgnSig = sig;
+    }
+
     /// <summary>
     /// Maps a WM_NCHITTEST screen point to HTCLIENT when it lands on the visible pill (so we
     /// receive client mouse messages and run our own non-modal drag) or HTTRANSPARENT when it
@@ -1721,14 +1798,16 @@ internal sealed class CompositorHost : IDisposable
         if (!Win32.GetWindowRect(_hwnd, out var win))
             return Win32.HTCLIENT;
 
-        // The pill is centred in the padded window, inset by `_margin` on every side.
-        int left = win.Left + _margin;
-        int top = win.Top + _margin;
-        int right = left + _pillWidth;
-        int bottom = top + _pillHeight;
-
-        bool onPill = x >= left && x < right && y >= top && y < bottom;
-        if (onPill)
+        // The pill is centred in the padded window, inset by `_margin` on every side, and grows
+        // DOWNWARD to _curPillHeight as a wrapped multi-line query expands it. Match the hit region
+        // to the VISIBLE bar EXACTLY: the same grown height AND the same rounded-capsule shape
+        // (corner radius = base half-height, the radius the shader draws — see GlassRenderer
+        // UpdateParamsBuffer). So the hitbox expands with the bar, and the transparent rounded
+        // corners fall through (HTTRANSPARENT) instead of dragging the window.
+        float pillLeft = win.Left + _margin;
+        float pillTop  = win.Top + _margin;
+        float pillR    = _pillHeight * 0.5f; // capsule corner radius (base half-height)
+        if (PointInRoundedRect(x, y, pillLeft, pillTop, _pillWidth, _curPillHeight, pillR))
             return Win32.HTCLIENT;
 
         // The card region below the pill must also receive client mouse messages when it holds
@@ -1754,6 +1833,28 @@ internal sealed class CompositorHost : IDisposable
     /// <summary>True when client-px point (x,y) is inside the target-px rect.</summary>
     private static bool PointInRect(int x, int y, Vortice.RawRectF r)
         => x >= r.Left && x < r.Right && y >= r.Top && y < r.Bottom;
+
+    /// <summary>
+    /// True when point (x,y) is inside the rounded rectangle [left,top,width,height] with corner
+    /// radius <paramref name="radius"/> — i.e. inside the rect AND, in a corner zone, within the
+    /// corner arc. Used so the pill hit region matches the VISIBLE rounded-capsule bar exactly
+    /// (the transparent corners outside the arc are not "on the bar"). Radius is clamped to half
+    /// the smaller side so it can never exceed the rect.
+    /// </summary>
+    private static bool PointInRoundedRect(int x, int y, float left, float top, float width, float height, float radius)
+    {
+        float right = left + width, bottom = top + height;
+        if (x < left || x > right || y < top || y > bottom)
+            return false;
+        float r = MathF.Min(radius, MathF.Min(width, height) * 0.5f);
+        // Distance past the inner edge band in each axis (0 along the straight edges / centre).
+        float cxL = left + r, cxR = right - r, cyT = top + r, cyB = bottom - r;
+        float dx = x < cxL ? cxL - x : (x > cxR ? x - cxR : 0f);
+        float dy = y < cyT ? cyT - y : (y > cyB ? y - cyB : 0f);
+        // Inside the cross of the rect unless in a corner zone, where both dx,dy > 0 and the
+        // point must lie within the corner arc.
+        return dx * dx + dy * dy <= r * r;
+    }
 
     /// <summary>
     /// Routes a click inside the open settings panel to the field/model under the cursor. Consumes the

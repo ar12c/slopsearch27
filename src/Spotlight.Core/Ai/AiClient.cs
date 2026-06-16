@@ -20,6 +20,20 @@ public sealed class AiClient : IAiClient
     /// </summary>
     private const string UserAgent = "LiquidSpotlight/1.0";
 
+    /// <summary>
+    /// Builds the <c>Authorization: Bearer</c> header from a key that may have been pasted with
+    /// surrounding whitespace or embedded newlines (a very common copy artifact). .NET throws
+    /// <see cref="FormatException"/> if a header value contains a newline, which otherwise surfaces
+    /// as a silent "couldn't reach" — so strip CR/LF and trim. An empty key is left unset (some
+    /// OpenAI-compatible gateways allow unauthenticated GET /models).
+    /// </summary>
+    private static void SetAuth(HttpRequestMessage request, string? apiKey)
+    {
+        string key = (apiKey ?? string.Empty).Replace("\r", "").Replace("\n", "").Trim();
+        if (key.Length > 0)
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+    }
+
     private readonly HttpClient _http;
 
     /// <summary>Creates a client with an injected <see cref="HttpClient"/> (used in tests).</summary>
@@ -38,7 +52,7 @@ public sealed class AiClient : IAiClient
 
         using var request = new HttpRequestMessage(HttpMethod.Post, url);
         request.Headers.UserAgent.ParseAdd(UserAgent);
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", endpoint.ApiKey);
+        SetAuth(request, endpoint.ApiKey);
 
         var messages = new List<object>();
         if (!string.IsNullOrEmpty(endpoint.SystemPrompt))
@@ -77,7 +91,11 @@ public sealed class AiClient : IAiClient
         {
             if (!response!.IsSuccessStatusCode)
             {
-                yield return AiStreamEvent.ForError($"HTTP {(int)response.StatusCode} {response.ReasonPhrase}");
+                string detail = await ReadErrorBodyAsync(response, ct).ConfigureAwait(false);
+                var message = $"HTTP {(int)response.StatusCode} {response.ReasonPhrase}".TrimEnd();
+                if (detail.Length > 0)
+                    message += $": {detail}";
+                yield return AiStreamEvent.ForError(message);
                 yield break;
             }
 
@@ -106,7 +124,7 @@ public sealed class AiClient : IAiClient
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
             request.Headers.UserAgent.ParseAdd(UserAgent);
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", endpoint.ApiKey);
+            SetAuth(request, endpoint.ApiKey);
 
             using var response = await _http.SendAsync(request, ct).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
@@ -133,6 +151,55 @@ public sealed class AiClient : IAiClient
         {
             return Array.Empty<string>();
         }
+    }
+
+    /// <summary>
+    /// Reads the body of a non-success response so the provider's actual error (unknown model,
+    /// unsupported parameter, gateway/upstream message, …) is surfaced instead of a bare status
+    /// code — the difference between "HTTP 500" and "HTTP 500: model 'x' does not exist". OpenAI
+    /// -compatible APIs return a <c>{ "error": { "message": ... } }</c> envelope, so we extract
+    /// that message when present and fall back to the raw body otherwise (HTML/plain error pages).
+    /// Never throws — a diagnostic read must not mask the original failure — and truncates so the
+    /// inline error stays readable.
+    /// </summary>
+    private static async Task<string> ReadErrorBodyAsync(HttpResponseMessage response, CancellationToken ct)
+    {
+        string body;
+        try
+        {
+            body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            return string.Empty;
+        }
+
+        body = body.Trim();
+        if (body.Length == 0)
+            return string.Empty;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty("error", out var err))
+            {
+                string? msg = err.ValueKind == JsonValueKind.Object && err.TryGetProperty("message", out var m)
+                    ? m.GetString()
+                    : err.GetString();
+                if (!string.IsNullOrWhiteSpace(msg))
+                    body = msg!.Trim();
+            }
+        }
+        catch (JsonException)
+        {
+            // Not JSON (e.g. an HTML 500 page or plain text) — keep the raw body.
+        }
+
+        const int max = 500;
+        if (body.Length > max)
+            body = body[..max] + "…";
+        return body;
     }
 
     /// <summary>

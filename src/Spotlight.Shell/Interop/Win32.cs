@@ -298,6 +298,32 @@ internal static class Win32
     public static extern bool SetWindowPos(
         IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
+    // ---- Window region (input + display shaping) ----------------------
+    // A DirectComposition window (WS_EX_NOREDIRECTIONBITMAP) is NOT layered, so returning
+    // HTTRANSPARENT from WM_NCHITTEST does not pass clicks through to the apps behind it — the
+    // whole rectangular window swallows input. Constraining the window to a REGION makes the OS
+    // treat everything outside it as "not the window": clicks there fall through, and only the
+    // region is drawn. We shape the region to the visible pill (+ answer card) so the empty space
+    // around the bar is click-through. SetWindowRgn takes ownership of the HRGN passed to it.
+    public const int RGN_OR = 2;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, [MarshalAs(UnmanagedType.Bool)] bool bRedraw);
+
+    [DllImport("gdi32.dll")]
+    public static extern IntPtr CreateRoundRectRgn(int x1, int y1, int x2, int y2, int w, int h);
+
+    [DllImport("gdi32.dll")]
+    public static extern IntPtr CreateRectRgn(int x1, int y1, int x2, int y2);
+
+    [DllImport("gdi32.dll")]
+    public static extern int CombineRgn(IntPtr hrgnDest, IntPtr hrgnSrc1, IntPtr hrgnSrc2, int fnCombineMode);
+
+    [DllImport("gdi32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool DeleteObject(IntPtr ho);
+
+
     [DllImport("kernel32.dll")]
     public static extern IntPtr GetModuleHandle(string? lpModuleName);
 
