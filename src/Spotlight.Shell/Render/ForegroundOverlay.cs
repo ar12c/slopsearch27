@@ -232,10 +232,15 @@ internal sealed class ForegroundOverlay : IDisposable
 
     // ---- Answer rows (Task 4: plain text below the pill) ----------------------
     private IDWriteTextFormat? _answerFormat;   // answer body rows
-    private IDWriteTextFormat? _titleFormat;    // Task 8: bold question title at the card top
+    private IDWriteTextFormat? _questionFormat; // regular-weight text inside the question chat bubble
     private D2D.ID2D1SolidColorBrush? _answerBrush;    // normal answer text (near-white)
     private D2D.ID2D1SolidColorBrush? _errorBrush;     // red-ish error rows
     private D2D.ID2D1SolidColorBrush? _citationBrush;  // dimmed citation chips
+    // Question chat-bubble glass: a subtle white-tint fill with a slightly brighter 1px rim, drawn as
+    // a right-aligned rounded "user message" bubble at the card top (replaces the old bold title).
+    private D2D.ID2D1SolidColorBrush? _bubbleFillBrush; // subtle white tint fill
+    private D2D.ID2D1SolidColorBrush? _bubbleRimBrush;  // slightly brighter rim
+    private D2D.ID2D1SolidColorBrush? _bubbleTextBrush; // white question text
     // Markdown block decoration brushes (Task 8 — styled answer rendering):
     //   _codeBlockBgBrush — subtle translucent fill behind a fenced code-block line.
     //   _quoteBarBrush     — thin vertical accent bar in the gutter of a blockquote line.
@@ -300,10 +305,10 @@ internal sealed class ForegroundOverlay : IDisposable
     // without limit as the final row's text streams in.
     private readonly Dictionary<string, float> _rowHeightCache = new();
 
-    // Single-entry memo for MeasureCardTitleHeight: key = "pillH|wrapW|title", value = measured px.
-    // The title only changes on Submit and wrapW/pillH are stable per-frame, so hit-rate is ~100%.
-    private string? _titleHeightKey;
-    private float   _titleHeightVal;
+    // Single-entry memo for MeasureQuestionBubbleHeight: key = "pillH|cardW|question", value = measured px.
+    // The question only changes on Submit and cardW/pillH are stable per-frame, so hit-rate is ~100%.
+    private string? _bubbleHeightKey;
+    private float   _bubbleHeightVal;
 
     // Answer-card text padding as a fraction of pill height. Used for the LEFT inset (here) AND the
     // TOP inset (GlassRenderer._rowsTopPx references this same constant) so the answer text sits with
@@ -319,21 +324,21 @@ internal sealed class ForegroundOverlay : IDisposable
 
     // Per-row reveal tuning constants (all tunable by adjusting the values; the
     // web-demo reference is in web-demo/spotlight-demo.html, .row + @keyframes rowReveal).
-    // Rise: from 9 logical px down to 0 (Spring curve overshoots past 0 → -2px rebound,
-    //       then settles to 0 — matching the 70%-keyframe overshoot in the CSS).
-    private const float RevealRiseFrom    = 9f;    // start Y offset (logical px, positive = below)  (tunable)
-    private const float RevealDuration    = 0.26f; // total rise duration in seconds                  (tunable)
-    private const float RevealOpacityDur  = 0.20f; // opacity ramp duration (slightly faster)         (tunable)
+    // Rise: from 16 logical px down to 0 (Spring curve overshoots past 0 → small rebound,
+    //       then settles to 0). Pushed larger than the original 9px for a more pronounced lift.
+    private const float RevealRiseFrom    = 16f;   // start Y offset (logical px, positive = below)  (tunable)
+    private const float RevealDuration    = 0.55f; // total rise duration in seconds — slower settle  (tunable)
+    private const float RevealOpacityDur  = 0.34f; // opacity ramp duration                           (tunable)
     // Stagger: rows that appear in the same frame get a per-index stagger so they cascade
-    // rather than all appearing at once. 50ms per index matches the CSS stagger.
-    private const float RevealStagger     = 0.05f; // seconds between consecutive row start times     (tunable)
+    // rather than all appearing at once. ~110ms per index gives a clearer line-by-line cascade.
+    private const float RevealStagger     = 0.11f; // seconds between consecutive row start times     (tunable)
     // Blur approximation: for the first BlurFraction of the reveal draw the text twice
-    // more with tiny ±1px Y offsets at BlurAlphaScale fraction of the row's current opacity.
+    // more with tiny ±1.5px Y offsets at BlurAlphaScale fraction of the row's current opacity.
     // This fakes a directional motion-blur/softness during the rise without a real GPU blur.
     // Set BlurAlphaScale = 0f to disable the faked blur and use pure opacity+rise only.
-    private const float BlurFraction      = 0.40f; // portion of reveal where the fake blur is active (tunable)
-    private const float BlurAlphaScale    = 0.28f; // opacity of each extra ghost pass              (tunable)
-    private const float BlurOffsetPx      = 1.0f;  // Y offset for each ghost pass (px)              (tunable)
+    private const float BlurFraction      = 0.55f; // portion of reveal where the fake blur is active (tunable)
+    private const float BlurAlphaScale    = 0.30f; // opacity of each extra ghost pass              (tunable)
+    private const float BlurOffsetPx      = 1.5f;  // Y offset for each ghost pass (px)              (tunable)
 
     /// <summary>
     /// Creates the DirectWrite factory + text formats (device-independent) and the
@@ -410,6 +415,12 @@ internal sealed class ForegroundOverlay : IDisposable
         _answerBrush = ctx.CreateSolidColorBrush(new Color4(0.93f, 0.93f, 0.95f, 1.0f));
         _errorBrush = ctx.CreateSolidColorBrush(new Color4(1.0f, 0.45f, 0.42f, 1.0f));
         _citationBrush = ctx.CreateSolidColorBrush(new Color4(0.66f, 0.68f, 0.74f, 1.0f));
+
+        // Question chat-bubble glass (right-aligned user bubble): a subtle white-tint fill with a
+        // slightly brighter 1px rim, and crisp white text. Opacities are tunable.
+        _bubbleFillBrush = ctx.CreateSolidColorBrush(new Color4(1.0f, 1.0f, 1.0f, 0.14f)); // tunable
+        _bubbleRimBrush  = ctx.CreateSolidColorBrush(new Color4(1.0f, 1.0f, 1.0f, 0.22f)); // tunable
+        _bubbleTextBrush = ctx.CreateSolidColorBrush(new Color4(1.0f, 1.0f, 1.0f, 1.0f));  // tunable
 
         // Markdown block decorations: faint white code-block panel + a soft accent bar for quotes.
         _codeBlockBgBrush = ctx.CreateSolidColorBrush(new Color4(1.0f, 1.0f, 1.0f, 0.06f)); // tunable
@@ -531,7 +542,7 @@ internal sealed class ForegroundOverlay : IDisposable
         _placeholderFormat?.Dispose();
         _micFormat?.Dispose();
         _answerFormat?.Dispose();
-        _titleFormat?.Dispose();
+        _questionFormat?.Dispose();
 
         float bodySize = height * 0.30f; // ~45px at h=150
 
@@ -601,18 +612,19 @@ internal sealed class ForegroundOverlay : IDisposable
         float answerLineH = height * 0.26f;
         _answerFormat.SetLineSpacing(LineSpacingMethod.Uniform, answerLineH, answerLineH * 0.8f);
 
-        // Task 8 — bold question TITLE at the top of the answer card (macOS layout). Sized between
-        // the query (0.30) and answer body (0.20); bold so it reads as a heading. Wraps within the
-        // card width and grows downward (the renderer measures the same wrap to offset the rows).
-        float titleSize = height * 0.26f;
-        _titleFormat = MakeAppTextFormat(
-            FontWeight.SemiBold,
+        // Question chat-bubble text (macOS / Apple-Intelligence user bubble). Regular weight — NOT the
+        // old bold title — sized between the query (0.30) and answer body (0.20). Wraps within the
+        // bubble's content width so a long question grows the bubble downward (the renderer measures
+        // the same wrap to offset the rows below the bubble).
+        float questionSize = height * 0.22f;
+        _questionFormat = MakeAppTextFormat(
+            FontWeight.Normal,
             FontStyle.Normal,
             FontStretch.Normal,
-            titleSize);
-        _titleFormat.TextAlignment = TextAlignment.Leading;
-        _titleFormat.ParagraphAlignment = ParagraphAlignment.Near;
-        _titleFormat.WordWrapping = WordWrapping.Wrap;
+            questionSize);
+        _questionFormat.TextAlignment = TextAlignment.Leading;
+        _questionFormat.ParagraphAlignment = ParagraphAlignment.Near;
+        _questionFormat.WordWrapping = WordWrapping.Wrap;
 
         // Task 5 — "Looking into it…" label format.
         // ~14.5px at a 60px pill height (height * 0.242). Tune the coefficient for visual weight.
@@ -1593,70 +1605,124 @@ internal sealed class ForegroundOverlay : IDisposable
         }
     }
 
-    // ---- Task 8: answered-panel title (macOS layout) --------------------------
+    // ---- Question chat bubble (right-aligned user bubble at the card top) ------
     // The chrome row (close/settings) occupies inset + 2·r ≈ pillHeight·0.72 from the card top
-    // (see DrawCardChrome: inset=0.20·h, r=0.26·h). The title begins just below it; the answer
-    // rows begin below the title. These fractions keep title / rows / Ask-bar geometry in sync
-    // across DrawCardTitle, MeasureCardTitleHeight, and the renderer's rows-top + hit-tests.
-    /// <summary>Fraction of the base pill height from the card top to the title top (below the chrome
-    /// row). The renderer reads this to place the answer rows below the title.</summary>
-    public const float TitleTopFrac = 0.78f;   // title top = cardTop + pillHeight·TitleTopFrac
+    // (see DrawCardChrome: inset=0.20·h, r=0.26·h). The bubble begins just below it; the answer
+    // rows begin below the bubble. These fractions keep bubble / rows / Ask-bar geometry in sync
+    // across DrawQuestionBubble, MeasureQuestionBubbleHeight, and the renderer's rows-top + hit-tests.
+    /// <summary>Fraction of the base pill height from the card top to the question bubble top (below the
+    /// chrome row). The renderer reads this to place the answer rows below the bubble.</summary>
+    public const float QuestionBubbleTopFrac = 0.78f;   // bubble top = cardTop + pillHeight·QuestionBubbleTopFrac
 
-    /// <summary>Left/right inset for the title (matches the answer rows' <see cref="AnswerPadFrac"/>).</summary>
-    private static float TitleInset(float h) => h * AnswerPadFrac;
+    /// <summary>Left/right inset of the card body the bubble lives in (matches the answer rows'
+    /// <see cref="AnswerPadFrac"/>). The bubble's right edge sits at this inset; its left edge floats.</summary>
+    private static float BubbleInset(float h) => h * AnswerPadFrac;
+
+    // Bubble internal padding + shape (tunable; scale off the base pill height so they track type size).
+    // At h≈150 these give ≈13px horizontal / ≈9px vertical padding and an ≈17px corner radius.
+    private static float BubblePadX(float h)  => h * 0.087f; // horizontal text inset inside the bubble (tunable)
+    private static float BubblePadY(float h)  => h * 0.060f; // vertical text inset inside the bubble   (tunable)
+    private static float BubbleRadius(float h) => h * 0.113f; // corner radius                            (tunable)
+
+    /// <summary>Fraction of the card body width the bubble may grow to before the question wraps to
+    /// more lines (an iMessage-style "hug the text, cap the width" bubble).</summary>
+    private const float BubbleMaxWidthFrac = 0.78f; // tunable
+
+    /// <summary>Width (px) of the card body the bubble is laid out within (card width minus the two
+    /// insets). Shared by draw and measure so they agree on the wrap/cap geometry.</summary>
+    private static float BubbleBodyWidth(float cardWidth, float h)
+        => MathF.Max(1f, cardWidth - BubbleInset(h) * 2f);
 
     /// <summary>
-    /// Wrap width (px) available to the title inside a card of <paramref name="cardWidth"/> at the
-    /// given base pill height. Shared by draw, measure, and the rows-top calculation.
+    /// Measures the question bubble's wrapped TEXT layout for <paramref name="question"/> in a card of
+    /// the given width at base pill height <paramref name="pillHeight"/>, returning the laid-out text
+    /// width and height (NOT including the bubble padding). The wrap width is capped so the bubble can
+    /// grow no wider than <see cref="BubbleMaxWidthFrac"/> of the card body; longer questions wrap and
+    /// grow taller. Returns (0,0) for an empty question. Shared by draw + height-measure so the bubble
+    /// hugs the text identically in both.
     /// </summary>
-    private static float TitleWrapWidth(float cardWidth, float h)
-        => MathF.Max(1f, cardWidth - TitleInset(h) * 2f);
-
-    /// <summary>
-    /// Measures the title's wrapped height (px) for <paramref name="title"/> in a card of the given
-    /// width at base pill height <paramref name="pillHeight"/>. Returns 0 for an empty title. The
-    /// renderer adds this to the title top to find where the answer rows begin.
-    /// </summary>
-    public float MeasureCardTitleHeight(string title, float cardWidth, int pillHeight)
+    private (float w, float h) MeasureQuestionText(string question, float cardWidth, int pillHeight)
     {
-        if (!_initialized || string.IsNullOrEmpty(title) || _dwriteFactory is null) return 0f;
-        EnsureFormats(pillHeight);
-        if (_titleFormat is null) return 0f;
-        float wrapW = TitleWrapWidth(cardWidth, pillHeight);
-        string key = $"{pillHeight}|{wrapW:F1}|{title}";
-        if (key == _titleHeightKey) return _titleHeightVal;
-        using IDWriteTextLayout layout = _dwriteFactory.CreateTextLayout(title, _titleFormat, wrapW, 100000f);
-        _titleHeightKey = key;
-        _titleHeightVal = layout.Metrics.Height;
-        return _titleHeightVal;
+        if (!_initialized || string.IsNullOrEmpty(question) || _dwriteFactory is null || _questionFormat is null)
+            return (0f, 0f);
+        float h = pillHeight;
+        float bodyW   = BubbleBodyWidth(cardWidth, h);
+        float maxBubbleW = bodyW * BubbleMaxWidthFrac;
+        float maxTextW   = MathF.Max(1f, maxBubbleW - BubblePadX(h) * 2f); // wrap width for the text
+        using IDWriteTextLayout layout = _dwriteFactory.CreateTextLayout(question, _questionFormat, maxTextW, 100000f);
+        // WidthIncludingTrailingWhitespace so the bubble hugs the true line width; height already
+        // reflects all wrapped lines. The text width never exceeds maxTextW (the layout wrap cap).
+        float tw = MathF.Min(maxTextW, layout.Metrics.WidthIncludingTrailingWhitespace);
+        return (tw, layout.Metrics.Height);
     }
 
     /// <summary>
-    /// Draws the submitted question as a bold title at the top of the answer card, just below the
-    /// chrome row. Mirrors <see cref="MeasureCardTitleHeight"/> geometry so the rows that follow
-    /// line up. No-op for an empty title.
+    /// Measures the question bubble's full wrapped height (px) — text height plus the bubble's vertical
+    /// padding — for <paramref name="question"/> in a card of the given width at base pill height
+    /// <paramref name="pillHeight"/>. Returns 0 for an empty question. The renderer adds this to the
+    /// bubble top to find where the answer rows begin. Memoised on "pillH|cardW|question".
+    /// </summary>
+    public float MeasureQuestionBubbleHeight(string question, float cardWidth, int pillHeight)
+    {
+        if (!_initialized || string.IsNullOrEmpty(question) || _dwriteFactory is null) return 0f;
+        EnsureFormats(pillHeight);
+        if (_questionFormat is null) return 0f;
+        string key = $"{pillHeight}|{cardWidth:F1}|{question}";
+        if (key == _bubbleHeightKey) return _bubbleHeightVal;
+        (float _, float textH) = MeasureQuestionText(question, cardWidth, pillHeight);
+        _bubbleHeightKey = key;
+        _bubbleHeightVal = textH <= 0f ? 0f : textH + BubblePadY(pillHeight) * 2f;
+        return _bubbleHeightVal;
+    }
+
+    /// <summary>
+    /// Draws the submitted question as a right-aligned rounded glass "chat bubble" (iMessage / Apple-
+    /// Intelligence user-message style) at the top of the answer card, just below the chrome row. The
+    /// bubble hugs the question text (width = text + horizontal padding, capped at
+    /// <see cref="BubbleMaxWidthFrac"/> of the card body so a long question wraps and grows taller) and
+    /// its right edge sits at the card body's right inset while its left edge floats. Mirrors
+    /// <see cref="MeasureQuestionBubbleHeight"/> geometry so the rows that follow line up. The bubble is
+    /// drawn immediately (it is NOT part of the answer-row reveal animation). No-op for an empty question.
     /// </summary>
     /// <param name="ctx">Active D2D device context (inside BeginDraw).</param>
     /// <param name="cardLeft">Card left edge in target px.</param>
     /// <param name="cardTop">Card top edge in target px.</param>
     /// <param name="cardWidth">Card width in target px.</param>
-    /// <param name="pillHeight">Base pill height in target px — sizes the title font/insets.</param>
-    /// <param name="title">The submitted question.</param>
-    public void DrawCardTitle(D2D.ID2D1DeviceContext ctx, float cardLeft, float cardTop,
-                              float cardWidth, int pillHeight, string title)
+    /// <param name="pillHeight">Base pill height in target px — sizes the bubble font/padding/insets.</param>
+    /// <param name="question">The submitted question.</param>
+    public void DrawQuestionBubble(D2D.ID2D1DeviceContext ctx, float cardLeft, float cardTop,
+                                   float cardWidth, int pillHeight, string question)
     {
-        if (!_initialized || string.IsNullOrEmpty(title)) return;
+        if (!_initialized || string.IsNullOrEmpty(question)) return;
         EnsureFormats(pillHeight);
-        if (_titleFormat is null || _textBrush is null || _dwriteFactory is null) return;
+        if (_questionFormat is null || _bubbleFillBrush is null || _bubbleRimBrush is null
+            || _bubbleTextBrush is null || _dwriteFactory is null) return;
 
         float h = pillHeight;
-        float left = cardLeft + TitleInset(h);
-        float top  = cardTop + h * TitleTopFrac;
-        float wrapW = TitleWrapWidth(cardWidth, h);
+        float padX = BubblePadX(h), padY = BubblePadY(h);
 
-        using IDWriteTextLayout layout = _dwriteFactory.CreateTextLayout(title, _titleFormat, wrapW, 100000f);
-        ctx.DrawTextLayout(new Vector2(left, top), layout,
-            (D2D.ID2D1Brush)_textBrush, D2D.DrawTextOptions.None);
+        (float textW, float textH) = MeasureQuestionText(question, cardWidth, pillHeight);
+        if (textH <= 0f) return;
+
+        // Bubble box hugs the text + padding; right edge pinned to the body's right inset, left floats.
+        float bubbleW   = textW + padX * 2f;
+        float bubbleH   = textH + padY * 2f;
+        float bubbleRight = cardLeft + cardWidth - BubbleInset(h);
+        float bubbleLeft  = bubbleRight - bubbleW;
+        float bubbleTop   = cardTop + h * QuestionBubbleTopFrac;
+        float bubbleBottom = bubbleTop + bubbleH;
+        float radius = BubbleRadius(h);
+
+        var box = new D2D.RoundedRectangle(
+            new Vortice.RawRectF(bubbleLeft, bubbleTop, bubbleRight, bubbleBottom), radius, radius);
+        ctx.FillRoundedRectangle(box, _bubbleFillBrush);   // subtle white-tint glass fill
+        ctx.DrawRoundedRectangle(box, _bubbleRimBrush, 1f); // slightly brighter 1px rim
+
+        // Text inset by the bubble padding; wrapped within the bubble's content width.
+        using IDWriteTextLayout layout = _dwriteFactory.CreateTextLayout(
+            question, _questionFormat, MathF.Max(1f, textW), 100000f);
+        ctx.DrawTextLayout(new Vector2(bubbleLeft + padX, bubbleTop + padY), layout,
+            (D2D.ID2D1Brush)_bubbleTextBrush, D2D.DrawTextOptions.None);
     }
 
     /// <summary>
@@ -2168,7 +2234,10 @@ internal sealed class ForegroundOverlay : IDisposable
         _quoteBarBrush?.Dispose();
         _answerBrush?.Dispose();
         _answerFormat?.Dispose();
-        _titleFormat?.Dispose();
+        _bubbleTextBrush?.Dispose();
+        _bubbleRimBrush?.Dispose();
+        _bubbleFillBrush?.Dispose();
+        _questionFormat?.Dispose();
         _micGeomBrush?.Dispose();
         _caretBlueBrush?.Dispose();
         _caretRedBrush?.Dispose();

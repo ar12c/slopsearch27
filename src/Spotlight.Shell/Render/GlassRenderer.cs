@@ -1006,14 +1006,15 @@ internal sealed class GlassRenderer : IDisposable
 
         if (answerBar && _overlay is not null)
         {
-            // ----- Title at the card top (below the chrome row) -----
-            _overlay.DrawCardTitle(_d2dContext!, cardLeftPx, cardTopPx, cardWidthPx, pillH, Title);
+            // ----- Question chat bubble at the card top (below the chrome row) -----
+            _overlay.DrawQuestionBubble(_d2dContext!, cardLeftPx, cardTopPx, cardWidthPx, pillH, Title);
 
-            // Rows begin below the (wrapped) title. The title top mirrors DrawCardTitle's geometry;
-            // add the measured title height + a small gap so the answer never overlaps the title.
-            float titleH = _overlay.MeasureCardTitleHeight(Title, cardWidthPx, pillH);
-            if (titleH > 0f)
-                rowsTop = cardTopPx + pillH * ForegroundOverlay.TitleTopFrac + titleH + pillH * 0.10f;
+            // Rows begin below the (wrapped) question bubble. The bubble top mirrors
+            // DrawQuestionBubble's geometry; add the measured bubble height + a small gap so the
+            // answer never overlaps the bubble.
+            float bubbleH = _overlay.MeasureQuestionBubbleHeight(Title, cardWidthPx, pillH);
+            if (bubbleH > 0f)
+                rowsTop = cardTopPx + pillH * ForegroundOverlay.QuestionBubbleTopFrac + bubbleH + pillH * 0.10f;
 
             // ----- "Ask" follow-up bar pinned to the card bottom -----
             // Reuse the SAME query Draw path (text/caret/selection/mic/gear) at a relocated rect.
@@ -1491,12 +1492,12 @@ internal sealed class GlassRenderer : IDisposable
         => _overlay?.MeasureAnswerContentHeight(rows, pillWidth, pillHeight) ?? 0f;
 
     /// <summary>
-    /// Wrapped height (target px) the bold answer-card title occupies in a card of the given width —
-    /// used by the host to reserve room above the answer rows. Returns 0 for an empty title or before
-    /// the overlay's formats exist.
+    /// Wrapped height (target px) the question chat bubble occupies in a card of the given width —
+    /// used by the host to reserve room above the answer rows. Returns 0 for an empty question or
+    /// before the overlay's formats exist.
     /// </summary>
-    public float MeasureCardTitleHeightPx(string title, int cardWidth, int pillHeight)
-        => _overlay?.MeasureCardTitleHeight(title, cardWidth, pillHeight) ?? 0f;
+    public float MeasureQuestionBubbleHeightPx(string question, int cardWidth, int pillHeight)
+        => _overlay?.MeasureQuestionBubbleHeight(question, cardWidth, pillHeight) ?? 0f;
 
     /// <summary>(settings field, insertion index) under (x,y) target px, or null. The masked API key
     /// is passed so indices map to the dots the overlay drew.</summary>

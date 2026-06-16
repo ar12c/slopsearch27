@@ -1312,20 +1312,21 @@ internal sealed class CompositorHost : IDisposable
         float topInset  = _pillHeight * ForegroundOverlay.AnswerPadFrac;  // matches GlassRenderer._rowsTopPx
         float bottomPad = _pillHeight * ForegroundOverlay.AnswerPadFrac;  // symmetric bottom padding
 
-        // Task 8 — answered-panel layout reserves room for the bold title at the top and the "Ask"
-        // follow-up bar at the bottom, so the answer rows sit clear of both. The title region runs
-        // from the card top (TitleTopFrac·h, below the chrome) plus the measured wrapped title plus a
-        // small gap; the Ask bar adds one pill height plus its inset above the card's bottom pad.
+        // Task 8 — answered-panel layout reserves room for the question chat bubble at the top and
+        // the "Ask" follow-up bar at the bottom, so the answer rows sit clear of both. The bubble
+        // region runs from the card top (QuestionBubbleTopFrac·h, below the chrome) plus the measured
+        // wrapped bubble plus a small gap; the Ask bar adds one pill height plus its inset above the
+        // card's bottom pad.
         SpotlightState st = _viewModel.State;
         bool answerLayout = st == SpotlightState.Answered || st == SpotlightState.Streaming || st == SpotlightState.Error;
         if (answerLayout && _glassRenderer is not null)
         {
-            // Title reserved at _pillWidth (base pill width), consistent with the answer-rows
+            // Bubble reserved at _pillWidth (base pill width), consistent with the answer-rows
             // reservation above. The card is content-driven (no expand), so this width matches the
-            // width DrawCardTitle measures at — the reservation neither over- nor under-reserves.
-            float titleH = _glassRenderer.MeasureCardTitleHeightPx(_viewModel.Question, _pillWidth, _pillHeight);
-            if (titleH > 0f)
-                topInset = _pillHeight * ForegroundOverlay.TitleTopFrac + titleH + _pillHeight * 0.10f;
+            // width DrawQuestionBubble measures at — the reservation neither over- nor under-reserves.
+            float bubbleH = _glassRenderer.MeasureQuestionBubbleHeightPx(_viewModel.Question, _pillWidth, _pillHeight);
+            if (bubbleH > 0f)
+                topInset = _pillHeight * ForegroundOverlay.QuestionBubbleTopFrac + bubbleH + _pillHeight * 0.10f;
             bottomPad += _pillHeight + _pillHeight * ForegroundOverlay.AnswerPadFrac; // Ask bar + its inset
         }
 
