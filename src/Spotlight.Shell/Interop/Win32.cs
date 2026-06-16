@@ -471,6 +471,142 @@ internal static class Win32
     public static extern int CreateDispatcherQueueController(
         DispatcherQueueOptions options,
         [MarshalAs(UnmanagedType.IUnknown)] out object dispatcherQueueController);
+
+    // ---- File open dialog (IFileOpenDialog) -----------------------------
+    // Common Item Dialog COM API used by FilePicker.cs to show the native file picker
+    // (paperclip attach). The dialog is modal and MUST run on an STA thread (see FilePicker).
+    //
+    // CLSCTX for the in-process dialog server.
+    public const uint CLSCTX_INPROC_SERVER = 0x1;
+
+    // CLSID/IIDs for the Common Item Dialog. Passed to CoCreateInstance / QueryInterface.
+    public static readonly Guid CLSID_FileOpenDialog = new("DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7");
+    public static readonly Guid IID_IFileOpenDialog  = new("D57C7288-D4AD-4768-BE02-9D969532D960");
+    public static readonly Guid IID_IShellItem       = new("43826D1E-E718-42EE-BC55-A1E261C37BFE");
+    public static readonly Guid IID_IShellItemArray  = new("B63EA76D-1F85-456F-A19C-48159EFA858B");
+
+    // FILEOPENDIALOGOPTIONS (FOS_*) flags set via IFileDialog::SetOptions. Only the subset
+    // we need is declared here.
+    public const uint FOS_FORCEFILESYSTEM  = 0x40;     // only file-system items (real paths)
+    public const uint FOS_ALLOWMULTISELECT = 0x200;    // multi-file selection
+    public const uint FOS_PATHMUSTEXIST    = 0x800;
+    public const uint FOS_FILEMUSTEXIST    = 0x1000;
+
+    // HRESULT returned by IModalWindow::Show when the user cancels the dialog.
+    // == HRESULT_FROM_WIN32(ERROR_CANCELLED).
+    public const int ERROR_CANCELLED_HRESULT = unchecked((int)0x800704C7);
+
+    // SIGDN: form of the display name requested via IShellItem::GetDisplayName.
+    // We only ever ask for the full file-system path.
+    public enum SIGDN : uint
+    {
+        SIGDN_FILESYSPATH = 0x80058000,
+    }
+
+    // File-type filter row for IFileDialog::SetFileTypes (one per dropdown entry).
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct COMDLG_FILTERSPEC
+    {
+        [MarshalAs(UnmanagedType.LPWStr)] public string pszName;   // display label, e.g. "Images"
+        [MarshalAs(UnmanagedType.LPWStr)] public string pszSpec;   // ";"-separated pattern, e.g. "*.png;*.jpg"
+    }
+
+    // ole32!CoCreateInstance — used to instantiate the FileOpenDialog COM server. The
+    // returned IFileOpenDialog is marshaled as the managed interface declared below.
+    [DllImport("ole32.dll")]
+    public static extern int CoCreateInstance(
+        in Guid rclsid,
+        IntPtr pUnkOuter,
+        uint dwClsContext,
+        in Guid riid,
+        [MarshalAs(UnmanagedType.Interface)] out object ppv);
+}
+
+/// <summary>
+/// <c>IFileOpenDialog</c> as a single flattened interface that declares EVERY vtable slot,
+/// in order, from <c>IModalWindow</c> → <c>IFileDialog</c> → <c>IFileOpenDialog</c>. COM
+/// dispatches purely by vtable index, so the slot order below MUST match the native layout
+/// exactly; methods we never call are still declared (as stubs) so the indices line up.
+/// IID: D57C7288-D4AD-4768-BE02-9D969532D960.
+/// </summary>
+/// <remarks>
+/// Unused-parameter shapes for the stubbed slots are kept loose (<c>IntPtr</c>) on purpose —
+/// we never invoke them, so their exact marshaling is irrelevant; only the slot count matters.
+/// </remarks>
+[ComImport]
+[Guid("D57C7288-D4AD-4768-BE02-9D969532D960")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IFileOpenDialog
+{
+    // --- IModalWindow (1 method) -------------------------------------------------------
+    // Slot 3 (after IUnknown's QueryInterface/AddRef/Release). Returns HRESULT via
+    // PreserveSig so we can inspect S_OK vs the cancel HRESULT without an exception.
+    [PreserveSig] int Show(IntPtr hwndOwner);                                           // [3]
+
+    // --- IFileDialog (inherits IModalWindow; adds slots [4]..[27]) ----------------------
+    void SetFileTypes(uint cFileTypes, [In] Win32.COMDLG_FILTERSPEC[] rgFilterSpec);     // [4]
+    void SetFileTypeIndex(uint iFileType);                                               // [5]
+    void GetFileTypeIndex(out uint piFileType);                                          // [6]
+    void Advise(IntPtr pfde, out uint pdwCookie);                                        // [7]  (unused)
+    void Unadvise(uint dwCookie);                                                        // [8]  (unused)
+    void SetOptions(uint fos);                                                           // [9]
+    void GetOptions(out uint pfos);                                                      // [10]
+    void SetDefaultFolder(IntPtr psi);                                                   // [11] (unused)
+    void SetFolder(IntPtr psi);                                                          // [12] (unused)
+    void GetFolder(out IntPtr ppsi);                                                     // [13] (unused)
+    void GetCurrentSelection(out IntPtr ppsi);                                           // [14] (unused)
+    void SetFileName([MarshalAs(UnmanagedType.LPWStr)] string pszName);                  // [15] (unused)
+    void GetFileName([MarshalAs(UnmanagedType.LPWStr)] out string pszName);              // [16] (unused)
+    void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string pszTitle);                    // [17]
+    void SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string pszText);             // [18] (unused)
+    void SetFileNameLabel([MarshalAs(UnmanagedType.LPWStr)] string pszLabel);            // [19] (unused)
+    void GetResult(out IShellItem ppsi);                                                 // [20] single-result fallback
+    void AddPlace(IntPtr psi, int fdap);                                                 // [21] (unused)
+    void SetDefaultExtension([MarshalAs(UnmanagedType.LPWStr)] string pszDefaultExt);    // [22] (unused)
+    void Close(int hr);                                                                  // [23] (unused)
+    void SetClientGuid(in Guid guid);                                                    // [24] (unused)
+    void ClearClientData();                                                              // [25] (unused)
+    void SetFilter(IntPtr pFilter);                                                      // [26] (unused)
+
+    // --- IFileOpenDialog (inherits IFileDialog; adds slots [27]..[28]) -----------------
+    void GetResults(out IShellItemArray ppenum);                                         // [27] multi-select results
+    void GetSelectedItems(out IShellItemArray ppsai);                                    // [28] (unused)
+}
+
+/// <summary>
+/// <c>IShellItem</c> — a single item returned by the dialog. We only call
+/// <see cref="GetDisplayName"/> to read the full file-system path.
+/// IID: 43826D1E-E718-42EE-BC55-A1E261C37BFE.
+/// </summary>
+[ComImport]
+[Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IShellItem
+{
+    void BindToHandler(IntPtr pbc, in Guid bhid, in Guid riid, out IntPtr ppv);          // [3] (unused)
+    void GetParent(out IShellItem ppsi);                                                 // [4] (unused)
+    void GetDisplayName(Win32.SIGDN sigdnName, [MarshalAs(UnmanagedType.LPWStr)] out string ppszName); // [5]
+    void GetAttributes(uint sfgaoMask, out uint psfgaoAttribs);                          // [6] (unused)
+    void Compare(IShellItem psi, uint hint, out int piOrder);                            // [7] (unused)
+}
+
+/// <summary>
+/// <c>IShellItemArray</c> — the collection of items from a multi-select dialog. We call
+/// <see cref="GetCount"/> and <see cref="GetItemAt"/> to enumerate the chosen files.
+/// IID: B63EA76D-1F85-456F-A19C-48159EFA858B.
+/// </summary>
+[ComImport]
+[Guid("B63EA76D-1F85-456F-A19C-48159EFA858B")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IShellItemArray
+{
+    void BindToHandler(IntPtr pbc, in Guid bhid, in Guid riid, out IntPtr ppvOut);       // [3] (unused)
+    void GetPropertyStore(int flags, in Guid riid, out IntPtr ppv);                      // [4] (unused)
+    void GetPropertyDescriptionList(IntPtr keyType, in Guid riid, out IntPtr ppv);       // [5] (unused)
+    void GetAttributes(int attribFlags, uint sfgaoMask, out uint psfgaoAttribs);         // [6] (unused)
+    void GetCount(out uint pdwNumItems);                                                 // [7]
+    void GetItemAt(uint dwIndex, out IShellItem ppsi);                                   // [8]
+    void EnumItems(out IntPtr ppenumShellItems);                                         // [9] (unused)
 }
 
 /// <summary>
