@@ -96,6 +96,12 @@ internal sealed class SpotlightViewModel
     private readonly List<AnswerRow> _rows = new();
     private readonly List<AnswerRow> _displayRows = new();
 
+    // Pending attachments to send with the NEXT Submit (paperclip → file picker → AddAttachment).
+    // Message-thread-only: mutated solely by AddAttachment/RemoveAttachment/Submit/Reset, all of
+    // which the threading contract requires to run on the message thread. Submit captures a SNAPSHOT
+    // and then clears this, so the background stream is unaffected by later list mutation.
+    private readonly List<AiAttachment> _attachments = new();
+
     private CancellationTokenSource? _cts;
     // The generation a streaming task belongs to. Drain ignores events whose generation is
     // stale (a newer Submit/Cancel happened), so late events from a cancelled stream are
@@ -126,6 +132,35 @@ internal sealed class SpotlightViewModel
     /// lines filtered out. Read-only snapshot for the renderer (message thread). Rebuilt by
     /// <see cref="Drain"/> from the raw <see cref="_rows"/> accumulation.</summary>
     public IReadOnlyList<AnswerRow> Rows => _displayRows;
+
+    /// <summary>The pending attachments queued for the next <see cref="Submit"/>. Read-only snapshot
+    /// for the renderer/host (message thread). Mutated only via <see cref="AddAttachment"/> /
+    /// <see cref="RemoveAttachment"/> / <see cref="Submit"/> / <see cref="Reset"/>.</summary>
+    public IReadOnlyList<AiAttachment> Attachments => _attachments;
+
+    /// <summary>True when at least one attachment is pending — handy for the chip-row layout reservation.</summary>
+    public bool HasAttachments => _attachments.Count > 0;
+
+    /// <summary>
+    /// Adds a pending attachment to send with the next <see cref="Submit"/>. MUST be called on the
+    /// message thread (the host drains its picker-result queue there and calls this per attachment).
+    /// </summary>
+    public void AddAttachment(AiAttachment a)
+    {
+        if (a is null) return;
+        _attachments.Add(a);
+    }
+
+    /// <summary>
+    /// Removes the pending attachment at <paramref name="index"/> (no-op when out of range — the
+    /// chip ✕ hit rects are re-derived each frame, so a stale index is harmless). MUST be called on
+    /// the message thread.
+    /// </summary>
+    public void RemoveAttachment(int index)
+    {
+        if (index < 0 || index >= _attachments.Count) return;
+        _attachments.RemoveAt(index);
+    }
 
     /// <summary>
     /// Handle Enter. Routes the query, validates settings, and starts a background stream.
@@ -187,6 +222,13 @@ internal sealed class SpotlightViewModel
         _cts = new CancellationTokenSource();
         CancellationToken ct = _cts.Token;
 
+        // Capture a SNAPSHOT of the pending attachments so later list mutation (a new pick, a chip
+        // remove, or the clear below) can't affect this in-flight stream. The snapshot is passed to
+        // the background task; the pending list is cleared right after dispatch — these attachments
+        // have been sent and must not ride along with the NEXT query.
+        AiAttachment[] attachments = _attachments.ToArray();
+        _attachments.Clear();
+
         // Background task: enqueue events only. No rows/state mutation here.
         // NOTE: ct is NOT passed as the scheduling token — a pre-cancelled token would prevent
         // the lambda from ever running (and its catch blocks would never execute). Cancellation
@@ -195,7 +237,7 @@ internal sealed class SpotlightViewModel
         {
             try
             {
-                await foreach (AiStreamEvent ev in _client.StreamAsync(query, endpoint, ct: ct).ConfigureAwait(false))
+                await foreach (AiStreamEvent ev in _client.StreamAsync(query, endpoint, attachments, ct: ct).ConfigureAwait(false))
                 {
                     if (ct.IsCancellationRequested)
                         break;
@@ -356,6 +398,7 @@ internal sealed class SpotlightViewModel
         CancelInternal();
         _rows.Clear();
         _displayRows.Clear();
+        _attachments.Clear();
         DrainQueueNonApplying(); // drop any events from the just-cancelled generation
         Question = string.Empty;
         State = SpotlightState.Idle;

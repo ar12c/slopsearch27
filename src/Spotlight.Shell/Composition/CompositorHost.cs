@@ -65,6 +65,12 @@ internal sealed class CompositorHost : IDisposable
     // churn beyond the list itself; rebuilt only when there are rows).
     private readonly List<RenderRow> _renderRows = new();
 
+    // Reused buffer mapping the view model's pending attachments -> (name, isImage) for the renderer
+    // chip row. Rebuilt only when the attachment set changes (attachments change rarely), so the
+    // per-frame path just reuses the same list — allocation-light per the task's plumbing guidance.
+    private readonly List<(string name, bool isImage)> _attachChips = new();
+    private int _lastAttachSig = -1;
+
     // ===================== Task 8: in-app settings panel =====================
     // The settings panel is a parallel mode to Ask-AI: while open, the card morphs into the settings
     // panel and key/char input routes to _settingsPanel instead of _inputField. The view model is
@@ -84,6 +90,17 @@ internal sealed class CompositorHost : IDisposable
     // Single shared client for background model fetches (one HttpClient) — reused across opens
     // instead of allocating a new AiClient/HttpClient each time settings is opened.
     private readonly AiClient _settingsAiClient = new();
+
+    // ===================== Task 5: attach-files picker → message-thread hand-off =====================
+    // The paperclip opens the native file dialog on its own STA thread (FilePicker). Its continuation
+    // runs AttachmentLoader.Load on each picked path IN the background, then ENQUEUES the resulting
+    // non-null AiAttachment objects here. RenderTick (message thread) drains the queue and calls
+    // _viewModel.AddAttachment for each — so the VM is only ever mutated on the message thread.
+    private readonly ConcurrentQueue<AiAttachment> _attachmentQueue = new();
+    // True while the file dialog is open. While set, the focus-loss auto-hide is suppressed (the modal
+    // dialog steals focus and must NOT dismiss the overlay). Reset when the picker task completes and
+    // defensively on summon/reset.
+    private bool _pickerOpen;
 
     private int _dumpIndex;
     private bool _vsyncPaced;   // true when the host loop paces on the frame-latency waitable
@@ -430,6 +447,10 @@ internal sealed class CompositorHost : IDisposable
         // No leftover text selection or in-progress mouse gesture on a fresh summon.
         _answerSel = null;
         _mouseMode = MouseMode.None;
+
+        // Defensive: a fresh summon clears the picker-open flag so a stale flag (e.g. a dialog that
+        // was dismissed without our continuation seen) can't suppress the next focus-loss auto-hide.
+        _pickerOpen = false;
     }
 
     /// <summary>
@@ -615,6 +636,45 @@ internal sealed class CompositorHost : IDisposable
             old.Cancel();
             _ = Task.Run(() => { try { old.Dispose(); } catch { } });
         }
+    }
+
+    /// <summary>
+    /// Opens the native multi-select file dialog (paperclip click). Sets <see cref="_pickerOpen"/>
+    /// so the focus-loss auto-hide is suppressed while the modal dialog has focus, then awaits
+    /// <see cref="FilePicker.PickFilesAsync"/> (which runs on its own STA thread). The continuation
+    /// runs on a background thread: it loads each picked path via <see cref="AttachmentLoader.Load"/>
+    /// (disk I/O, off the message thread) and ENQUEUES the non-null results onto
+    /// <see cref="_attachmentQueue"/>; RenderTick drains that queue on the message thread and calls
+    /// <see cref="SpotlightViewModel.AddAttachment"/>. The continuation NEVER touches the view model
+    /// directly (threading contract) and clears <see cref="_pickerOpen"/> when the task completes.
+    /// </summary>
+    private void OpenFilePicker()
+    {
+        if (_pickerOpen)
+            return; // a dialog is already up — don't stack two.
+        _pickerOpen = true;
+
+        // PickFilesAsync runs the modal dialog on a dedicated STA thread and never throws; the result
+        // arrives on this continuation thread (NOT the message thread).
+        _ = FilePicker.PickFilesAsync(_hwnd).ContinueWith(t =>
+        {
+            try
+            {
+                IReadOnlyList<string> paths = t.Result; // never faults (FilePicker contract)
+                foreach (string path in paths)
+                {
+                    AiAttachment? att = AttachmentLoader.Load(path); // disk I/O off the message thread
+                    if (att is not null)
+                        _attachmentQueue.Enqueue(att);               // RenderTick drains → AddAttachment
+                }
+            }
+            finally
+            {
+                // Clear the suppression flag so focus-loss auto-hide works again. The overlay regains
+                // focus when the dialog closes; the next WM_ACTIVATE will see _pickerOpen == false.
+                _pickerOpen = false;
+            }
+        }, TaskScheduler.Default);
     }
 
     /// <summary>
@@ -814,6 +874,12 @@ internal sealed class CompositorHost : IDisposable
             }
         }
 
+        // Task 5 — apply any attachments the file-picker continuation loaded (message thread is the
+        // single mutator of view-model state). The continuation already ran AttachmentLoader.Load off
+        // this thread and enqueued only non-null results, so we just hand each to the view model.
+        while (_attachmentQueue.TryDequeue(out AiAttachment? att))
+            _viewModel.AddAttachment(att);
+
         IReadOnlyList<AnswerRow> rows = _viewModel.Rows;
         _renderRows.Clear();
         for (int i = 0; i < rows.Count; i++)
@@ -860,6 +926,12 @@ internal sealed class CompositorHost : IDisposable
                 && (st == SpotlightState.Answered || st == SpotlightState.Streaming || st == SpotlightState.Error);
             _glassRenderer.AnswerLayout = answerLayout;
             _glassRenderer.Title = answerLayout ? _viewModel.Question : string.Empty;
+
+            // Task 5 — feed the pending attachments to the renderer so it can draw the chip row above
+            // the Ask bar. Rebuild the (name,isImage) buffer only when the set changes; otherwise the
+            // renderer keeps drawing from the same list (chips change rarely).
+            UpdateAttachChips();
+            _glassRenderer.Attachments = _attachChips;
         }
 
         _glassRenderer?.RenderFrame(_inputField.Text, _inputField.CaretIndex, _renderRows,
@@ -868,6 +940,26 @@ internal sealed class CompositorHost : IDisposable
         // Shape the window to the visible bar (+ card) so clicks on the transparent area around it
         // fall through to the apps behind. Done after geometry is finalized for this frame.
         UpdateWindowRegion();
+    }
+
+    /// <summary>
+    /// Rebuilds <see cref="_attachChips"/> from the view model's pending attachments only when the set
+    /// changes (count + filenames + kinds hashed into a cheap signature). Keeps the per-frame path
+    /// allocation-free in the common case where attachments are unchanged. Message thread only.
+    /// </summary>
+    private void UpdateAttachChips()
+    {
+        IReadOnlyList<AiAttachment> atts = _viewModel.Attachments;
+        int sig = atts.Count;
+        for (int i = 0; i < atts.Count; i++)
+            sig = sig * 31 + HashCode.Combine(atts[i].FileName, atts[i].Kind);
+        if (sig == _lastAttachSig)
+            return;
+
+        _attachChips.Clear();
+        for (int i = 0; i < atts.Count; i++)
+            _attachChips.Add((atts[i].FileName, atts[i].Kind == AiAttachmentKind.Image));
+        _lastAttachSig = sig;
     }
 
     /// <summary>
@@ -1338,6 +1430,10 @@ internal sealed class CompositorHost : IDisposable
             if (bubbleH > 0f)
                 topInset = _pillHeight * ForegroundOverlay.QuestionBubbleTopFrac + bubbleH + _pillHeight * ForegroundOverlay.QuestionBubbleGapFrac;
             bottomPad += _pillHeight + _pillHeight * ForegroundOverlay.AnswerPadFrac; // Ask bar + its inset
+
+            // Task 5 — when attachments are pending, reserve the chip row above the Ask bar so the
+            // answer rows never overlap the chips. Mirrors ForegroundOverlay.DrawAttachmentChips.
+            bottomPad += ForegroundOverlay.AttachChipRowReserveHeight(_viewModel.Attachments.Count, _pillHeight);
         }
 
         float neededHalfY = (topInset + contentPx + bottomPad) * 0.5f;
@@ -1380,9 +1476,33 @@ internal sealed class CompositorHost : IDisposable
                 int cy = (short)((lpd >> 16) & 0xFFFF);
                 bool shiftDown = (Win32.GetKeyState(Win32.VK_SHIFT) & 0x8000) != 0;
 
-                // TODO(attachments): wire AttachRectPx to the file picker
-                //   if (_glassRenderer is not null && PointInRect(cx, cy, _glassRenderer.AttachRectPx))
-                //   { /* open file picker */ return IntPtr.Zero; }
+                // Task 5 — paperclip → open the file picker. Only when the Ask bar is actually shown
+                // (Answered/Streaming/Error, not settings) — that's the layout that draws the paperclip
+                // whose AttachRectPx we hit-test, matching how the other Ask-bar hits are gated.
+                SpotlightState pkState = _viewModel.State;
+                bool askBarShown = !_settingsOpen
+                    && (pkState == SpotlightState.Answered || pkState == SpotlightState.Streaming || pkState == SpotlightState.Error);
+                if (askBarShown && _glassRenderer is not null
+                    && PointInRect(cx, cy, _glassRenderer.AttachRectPx))
+                {
+                    OpenFilePicker();
+                    return IntPtr.Zero;
+                }
+
+                // Task 5 — chip ✕ → remove that attachment. Re-derive the rects each frame, so the
+                // index maps to the current attachment list. Done on the message thread.
+                if (_glassRenderer is not null)
+                {
+                    IReadOnlyList<Vortice.RawRectF> chipRects = _glassRenderer.AttachChipRemoveRectsPx;
+                    for (int ci = 0; ci < chipRects.Count; ci++)
+                    {
+                        if (PointInRect(cx, cy, chipRects[ci]))
+                        {
+                            _viewModel.RemoveAttachment(ci);
+                            return IntPtr.Zero;
+                        }
+                    }
+                }
                 // Settings is opened ONLY via the answer-panel chrome gear (SettingsRectPx), not the
                 // Ask-bar paperclip. The Ask-bar gear → settings path was removed in Task 4.
 
@@ -1654,9 +1774,13 @@ internal sealed class CompositorHost : IDisposable
             case Win32.WM_ACTIVATE:
                 // Focus-loss hides the overlay. The low word of wParam is the activation state;
                 // WA_INACTIVE means another window took focus. Ignore while dragging (we hold
-                // capture, not focus changes) — a drag never deactivates us anyway.
+                // capture, not focus changes) — a drag never deactivates us anyway. Also ignore
+                // while the file picker is open: the modal dialog steals focus and must NOT dismiss
+                // the overlay (Task 5). _pickerOpen clears when the picker task completes.
                 if (((int)wParam & 0xFFFF) == Win32.WA_INACTIVE)
                 {
+                    if (_pickerOpen)
+                        return IntPtr.Zero;
                     BeginDismiss();
                     return IntPtr.Zero;
                 }

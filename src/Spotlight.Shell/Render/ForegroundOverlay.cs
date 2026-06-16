@@ -122,6 +122,20 @@ internal sealed class ForegroundOverlay : IDisposable
     /// <see cref="Draw"/> has run for the current frame; exposed for future file-picker wiring.</summary>
     public Vortice.RawRectF AttachRect => _attachRect;
 
+    // ---- Task 5: attachment chip row (above the Ask bar) ----------------------
+    // Per-chip ✕ remove hit rects in TARGET px, set during DrawAttachmentChips and exposed so the
+    // host can hit-test a remove click (index i → RemoveAttachment(i)). Cleared by
+    // ClearAttachChipRects when no chips draw, mirroring ClearChromeRects.
+    private readonly List<Vortice.RawRectF> _attachChipRemoveRects = new();
+
+    /// <summary>Per-chip ✕ remove hit rects in TARGET px (index == attachment index). Valid only after
+    /// <see cref="DrawAttachmentChips"/> ran this frame; emptied by <see cref="ClearAttachChipRects"/>
+    /// when no chip row is drawn. The host hit-tests these to remove an attachment.</summary>
+    public IReadOnlyList<Vortice.RawRectF> AttachChipRemoveRects => _attachChipRemoveRects;
+
+    /// <summary>Clears the chip ✕ hit rects so a stale rect can't be clicked when no chips are shown.</summary>
+    public void ClearAttachChipRects() => _attachChipRemoveRects.Clear();
+
     // Close/settings button rects in TARGET px, valid after DrawCardChrome — the host hit-tests these.
     private Vortice.RawRectF _closeRect;
     private Vortice.RawRectF _settingsRect;
@@ -1798,10 +1812,181 @@ internal sealed class ForegroundOverlay : IDisposable
             (D2D.ID2D1Brush)_bubbleTextBrush, D2D.DrawTextOptions.None);
     }
 
+    // ---- Task 5: attachment chips (a row of filename chips above the Ask bar) --
+    // Each chip is a small rounded glass rect (subtle white-tint fill + 1px rim, matching the
+    // question bubble / Ask-bar styling) holding a tiny kind indicator, the (truncated) filename,
+    // and a small ✕ remove target at its right. The row sits directly above the bottom Ask bar; the
+    // renderer reserves space for it so the answer rows never overlap it. All sizes scale off the
+    // base pill height so chips track the rest of the overlay.
+    private static float ChipRowHeight(float h) => h * 0.42f;      // chip band height (px)   (tunable)
+    private static float ChipRowGap(float h)    => h * 0.10f;      // gap below the row → Ask bar (tunable)
+    private static float ChipHeight(float h)    => h * 0.34f;      // single chip height       (tunable)
+    private static float ChipPadX(float h)      => h * 0.10f;      // chip inner horizontal padding (tunable)
+    private static float ChipGap(float h)       => h * 0.08f;      // gap between chips        (tunable)
+    private static float ChipMaxWidth(float h)  => h * 2.6f;       // chip width cap (truncate the name) (tunable)
+
+    /// <summary>
+    /// Total height (target px) the attachment chip row + its gap below occupies, when there is at
+    /// least one attachment. The renderer adds this to the bottom reservation (above the Ask bar) so
+    /// the answer rows clear the chips. Returns 0 when there are no attachments.
+    /// </summary>
+    public static float AttachChipRowReserveHeight(int attachmentCount, int pillHeight)
+        => attachmentCount <= 0 ? 0f : ChipRowHeight(pillHeight) + ChipRowGap(pillHeight);
+
+    /// <summary>
+    /// Draws the attachment chip row inside [<paramref name="left"/>, <paramref name="right"/>] with
+    /// its BOTTOM at <paramref name="rowBottom"/> (the chips sit just above the Ask bar). Each chip
+    /// shows a tiny kind indicator, the filename (truncated with … to <see cref="ChipMaxWidth"/>),
+    /// and a ✕ remove target whose TARGET-px rect is recorded in <see cref="AttachChipRemoveRects"/>
+    /// at the matching index. Chips that would overflow <paramref name="right"/> are dropped (their
+    /// remove rect is recorded as default so the index space still lines up). The rects are cleared
+    /// first, so a no-attachment frame leaves them empty (the caller may also call
+    /// <see cref="ClearAttachChipRects"/>). No-op (rects cleared) when the list is empty.
+    /// </summary>
+    /// <param name="ctx">Active D2D device context (inside BeginDraw).</param>
+    /// <param name="attachments">(filename, isImage) per pending attachment, in index order.</param>
+    /// <param name="left">Chip-row left edge (target px) — matches the Ask-bar left inset.</param>
+    /// <param name="right">Chip-row right edge (target px).</param>
+    /// <param name="rowBottom">Bottom of the chip row (target px); chips are top-aligned within it.</param>
+    /// <param name="pillHeight">Base pill height (target px) — sizes the chip font/padding/shape.</param>
+    public void DrawAttachmentChips(D2D.ID2D1DeviceContext ctx,
+                                    IReadOnlyList<(string name, bool isImage)> attachments,
+                                    float left, float right, float rowBottom, int pillHeight)
+    {
+        _attachChipRemoveRects.Clear();
+        if (!_initialized || attachments.Count == 0) return;
+        EnsureFormats(pillHeight);
+        if (_settingsHintFormat is null || _dwriteFactory is null
+            || _bubbleFillBrush is null || _bubbleRimBrush is null
+            || _bubbleTextBrush is null || _chromeBrush is null) return;
+
+        float h = pillHeight;
+        float chipH   = ChipHeight(h);
+        float padX    = ChipPadX(h);
+        float gap     = ChipGap(h);
+        float rowH    = ChipRowHeight(h);
+        float maxChipW = ChipMaxWidth(h);
+        float radius  = chipH * 0.32f;            // chip corner radius (tunable)
+        float chipTop = rowBottom - rowH + (rowH - chipH) * 0.5f; // vertically centre the chip in the row band
+
+        // ✕ remove target: a small square at the chip's right, sized off the chip height.
+        float xBox = chipH * 0.62f;
+        float kindW = chipH * 0.46f;              // width reserved for the kind indicator at the chip left
+
+        float x = left;
+        for (int i = 0; i < attachments.Count; i++)
+        {
+            (string name, bool isImage) = attachments[i];
+            string label = name ?? string.Empty;
+
+            // Measure the (possibly truncated) label so the chip hugs its content up to the cap.
+            float labelMaxW = MathF.Max(1f, maxChipW - padX * 3f - kindW - xBox);
+            string shown = TruncateToWidth(label, _settingsHintFormat, labelMaxW, out float labelW);
+
+            float chipW = padX + kindW + padX * 0.5f + labelW + padX * 0.5f + xBox + padX;
+            chipW = MathF.Min(chipW, maxChipW);
+
+            // Stop if this chip would overflow the row width; keep the index slot empty so a later
+            // RemoveAttachment(i) index can never point at the wrong chip.
+            if (x + chipW > right + 0.5f)
+            {
+                _attachChipRemoveRects.Add(default);
+                continue;
+            }
+
+            var chipRect = new Vortice.RawRectF(x, chipTop, x + chipW, chipTop + chipH);
+            var rounded = new D2D.RoundedRectangle(chipRect, radius, radius);
+            ctx.FillRoundedRectangle(rounded, _bubbleFillBrush);    // subtle white-tint glass fill
+            ctx.DrawRoundedRectangle(rounded, _bubbleRimBrush, 1f); // slightly brighter 1px rim
+
+            // Kind indicator: a tiny rounded square (image) or two stacked lines (text doc) at the
+            // chip left, drawn with the chrome brush so it reads as a faint glyph.
+            float kindCx = x + padX + kindW * 0.5f;
+            float kindCy = chipTop + chipH * 0.5f;
+            float kindHalf = kindW * 0.34f;
+            float prevChrome = _chromeBrush.Opacity;
+            _chromeBrush.Opacity = 0.82f;
+            if (isImage)
+            {
+                var sq = new D2D.RoundedRectangle(
+                    new Vortice.RawRectF(kindCx - kindHalf, kindCy - kindHalf, kindCx + kindHalf, kindCy + kindHalf),
+                    kindHalf * 0.4f, kindHalf * 0.4f);
+                ctx.DrawRoundedRectangle(sq, _chromeBrush, 1.4f);
+                // A small dot inside hints at "image".
+                ctx.FillEllipse(new D2D.Ellipse(new Vector2(kindCx - kindHalf * 0.25f, kindCy + kindHalf * 0.1f), kindHalf * 0.28f, kindHalf * 0.28f), _chromeBrush);
+            }
+            else
+            {
+                // Text doc: an outlined rect with two short "text" lines.
+                var rect = new Vortice.RawRectF(kindCx - kindHalf * 0.8f, kindCy - kindHalf, kindCx + kindHalf * 0.8f, kindCy + kindHalf);
+                ctx.DrawRectangle(rect, _chromeBrush, 1.4f);
+                ctx.DrawLine(new Vector2(rect.Left + kindHalf * 0.3f, kindCy - kindHalf * 0.3f), new Vector2(rect.Right - kindHalf * 0.3f, kindCy - kindHalf * 0.3f), _chromeBrush, 1.2f);
+                ctx.DrawLine(new Vector2(rect.Left + kindHalf * 0.3f, kindCy + kindHalf * 0.3f), new Vector2(rect.Right - kindHalf * 0.3f, kindCy + kindHalf * 0.3f), _chromeBrush, 1.2f);
+            }
+            _chromeBrush.Opacity = prevChrome;
+
+            // Filename text.
+            float textLeft = x + padX + kindW + padX * 0.5f;
+            float textRight = x + chipW - padX - xBox - padX * 0.5f;
+            if (textRight > textLeft && shown.Length > 0)
+            {
+                var textRect = new Vortice.RawRectF(textLeft, chipTop, textRight, chipTop + chipH);
+                ctx.DrawText(shown, _settingsHintFormat, textRect, _bubbleTextBrush);
+            }
+
+            // ✕ remove target at the chip's right; record its rect for the host hit-test.
+            float xbLeft = x + chipW - padX - xBox;
+            float xbTop  = chipTop + (chipH - xBox) * 0.5f;
+            var removeRect = new Vortice.RawRectF(xbLeft, xbTop, xbLeft + xBox, xbTop + xBox);
+            _attachChipRemoveRects.Add(removeRect);
+
+            // Draw the ✕ glyph (two crossed lines) inside the remove box.
+            float xcx = xbLeft + xBox * 0.5f, xcy = xbTop + xBox * 0.5f, g = xBox * 0.26f;
+            float prevX = _chromeBrush.Opacity;
+            _chromeBrush.Opacity = 0.88f;
+            ctx.DrawLine(new Vector2(xcx - g, xcy - g), new Vector2(xcx + g, xcy + g), _chromeBrush, 1.6f);
+            ctx.DrawLine(new Vector2(xcx - g, xcy + g), new Vector2(xcx + g, xcy - g), _chromeBrush, 1.6f);
+            _chromeBrush.Opacity = prevX;
+
+            x += chipW + gap;
+        }
+    }
+
+    /// <summary>
+    /// Returns <paramref name="text"/> truncated with a trailing "…" so it fits within
+    /// <paramref name="maxW"/> px when laid out with <paramref name="format"/>, and reports the
+    /// measured width of the result in <paramref name="measuredW"/>. Cheap (one throw-away layout,
+    /// then a short binary-ish trim) — called once per chip on a draw, not in a tight loop.
+    /// </summary>
+    private string TruncateToWidth(string text, IDWriteTextFormat format, float maxW, out float measuredW)
+    {
+        measuredW = 0f;
+        if (_dwriteFactory is null || string.IsNullOrEmpty(text) || maxW <= 1f) return string.Empty;
+
+        float Measure(string s)
+        {
+            using IDWriteTextLayout l = _dwriteFactory.CreateTextLayout(s, format, 100000f, 1000f);
+            return l.Metrics.WidthIncludingTrailingWhitespace;
+        }
+
+        float full = Measure(text);
+        if (full <= maxW) { measuredW = full; return text; }
+
+        // Drop characters from the end until "head…" fits. Linear from the end is fine for filenames.
+        const string ell = "…";
+        for (int len = text.Length - 1; len >= 1; len--)
+        {
+            string candidate = text.Substring(0, len) + ell;
+            float w = Measure(candidate);
+            if (w <= maxW) { measuredW = w; return candidate; }
+        }
+        measuredW = Measure(ell);
+        return ell;
+    }
+
     /// <summary>
     /// Draws the answer-panel chrome — a pure-glass close (✕) button at top-left and a
     /// settings (⚙ gear) button at top-right — and records their hit rects (target px). The buttons
-    /// are translucent glass (faint fill + bright rim + glyph), no black gradient. The gear reuses
     /// the SAME gear glyph + icon text format as the Ask-bar paperclip/attach so it reads identically.
     /// </summary>
     public void DrawCardChrome(D2D.ID2D1DeviceContext ctx, float cardLeft, float cardTop,

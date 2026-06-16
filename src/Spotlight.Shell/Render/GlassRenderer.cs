@@ -248,6 +248,20 @@ internal sealed class GlassRenderer : IDisposable
     /// Default (all-zero) until the overlay has drawn.</summary>
     public Vortice.RawRectF AttachRectPx => _overlay?.AttachRect ?? default;
 
+    /// <summary>
+    /// The pending attachments to draw as chips above the Ask bar (filename + image/text kind). Set
+    /// by the host each frame from <c>SpotlightViewModel.Attachments</c>. The renderer reserves a chip
+    /// row above the Ask bar when this is non-empty and draws the chips in <see cref="DrawOverlay"/>.
+    /// Empty (the default) draws no chips and clears the chip hit rects.
+    /// </summary>
+    public IReadOnlyList<(string name, bool isImage)> Attachments { get; set; }
+        = Array.Empty<(string, bool)>();
+
+    /// <summary>The per-chip ✕ remove hit rects in TARGET px (index == attachment index), valid after
+    /// a Draw. Host hit-tests these to remove an attachment. Empty when no chips are drawn.</summary>
+    public IReadOnlyList<Vortice.RawRectF> AttachChipRemoveRectsPx
+        => _overlay?.AttachChipRemoveRects ?? Array.Empty<Vortice.RawRectF>();
+
     /// <summary>Close (✕) button rect in TARGET px (valid after a Draw). Host hit-tests this.</summary>
     public Vortice.RawRectF CloseRectPx => _overlay?.CloseRect ?? default;
     /// <summary>Settings (⚙ gear) button rect in TARGET px (valid after a Draw). Host hit-tests this.</summary>
@@ -1025,7 +1039,6 @@ internal sealed class GlassRenderer : IDisposable
             _askBarLeftPx   = cardLeftPx + barInset;
             _askBarTopPx    = cardTopPx + cardHeightPx - barInset - _askBarHeightPx;
         }
-
         _rowsTopDrawnPx = rowsTop;   // hit-test reads this so click-to-place matches the drawn rows
         _overlay.DrawAnswerRows(_d2dContext!, pillW, pillH, _answerRows, _pillLeftPx, rowsTop, _answerSel);
 
@@ -1064,11 +1077,29 @@ internal sealed class GlassRenderer : IDisposable
         // relocated rect, so caret/selection/wrapping/mic all work without forking the text layout.
         if (answerBar)
         {
-            _overlay.ActivePlaceholder = "Ask";
+            // Task 5 — attachment chip row directly above the Ask bar. Drawn before the bar so the
+            // chips sit in the reserved band between the answer rows and the Ask bar. Cleared when
+            // there are no attachments so a stale ✕ rect can't be clicked.
+            if (Attachments.Count > 0 && _overlay is not null)
+            {
+                float chipBottom = _askBarTopPx - pillH * ForegroundOverlay.AnswerPadFrac * 0.5f;
+                _overlay.DrawAttachmentChips(_d2dContext!, Attachments,
+                    _askBarLeftPx, _askBarLeftPx + _askBarWidthPx, chipBottom, pillH);
+            }
+            else
+            {
+                _overlay?.ClearAttachChipRects();
+            }
+
+            _overlay!.ActivePlaceholder = "Ask";
             _overlay.Draw(_d2dContext!,
                 (int)MathF.Round(_askBarWidthPx), (int)MathF.Round(_askBarHeightPx),
                 _queryText, _caretIndex, _askBarLeftPx, _askBarTopPx,
                 _querySelStart, _querySelEnd);
+        }
+        else
+        {
+            _overlay?.ClearAttachChipRects();
         }
 
         if (overlayScaled) _d2dContext!.Transform = System.Numerics.Matrix3x2.Identity;
