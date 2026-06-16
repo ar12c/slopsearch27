@@ -109,18 +109,18 @@ internal sealed class ForegroundOverlay : IDisposable
     /// has run for the current frame; the host uses it to hit-test settings-toggle clicks.</summary>
     public Vortice.RawRectF GearRect => _gearRect;
 
-    // Close/expand button rects in TARGET px, valid after DrawCardChrome — the host hit-tests these.
+    // Close/settings button rects in TARGET px, valid after DrawCardChrome — the host hit-tests these.
     private Vortice.RawRectF _closeRect;
-    private Vortice.RawRectF _expandRect;
+    private Vortice.RawRectF _settingsRect;
 
     /// <summary>The close (✕) button's rect in TARGET px. Valid only after <see cref="DrawCardChrome"/>;
     /// reset to default by <see cref="ClearChromeRects"/> when the answer panel isn't shown.</summary>
     public Vortice.RawRectF CloseRect => _closeRect;
-    /// <summary>The expand (↗) button's rect in TARGET px. See <see cref="CloseRect"/>.</summary>
-    public Vortice.RawRectF ExpandRect => _expandRect;
+    /// <summary>The settings (⚙ gear) button's rect in TARGET px. See <see cref="CloseRect"/>.</summary>
+    public Vortice.RawRectF SettingsRect => _settingsRect;
 
     /// <summary>Clears the chrome hit rects so stale rects can't be clicked when the panel is hidden.</summary>
-    public void ClearChromeRects() { _closeRect = default; _expandRect = default; }
+    public void ClearChromeRects() { _closeRect = default; _settingsRect = default; }
 
     /// <summary>
     /// A plain-fields snapshot of the settings-panel state the overlay draws from (Task 8). Built by
@@ -254,7 +254,7 @@ internal sealed class ForegroundOverlay : IDisposable
     private D2D.ID2D1SolidColorBrush? _orbCoreBrush;  // bright filled core of each orb
     private D2D.ID2D1SolidColorBrush? _lookingLabelBrush; // label text
 
-    // Answer-panel chrome (close/expand) — pure-glass buttons: white, opacity set per sub-draw
+    // Answer-panel chrome (close/settings) — pure-glass buttons: white, opacity set per sub-draw
     // (faint fill, brighter rim, bright glyph) so the buttons read as glass with NO black gradient.
     private D2D.ID2D1SolidColorBrush? _chromeBrush;
 
@@ -1589,7 +1589,7 @@ internal sealed class ForegroundOverlay : IDisposable
     }
 
     // ---- Task 8: answered-panel title (macOS layout) --------------------------
-    // The chrome row (close/expand) occupies inset + 2·r ≈ pillHeight·0.72 from the card top
+    // The chrome row (close/settings) occupies inset + 2·r ≈ pillHeight·0.72 from the card top
     // (see DrawCardChrome: inset=0.20·h, r=0.26·h). The title begins just below it; the answer
     // rows begin below the title. These fractions keep title / rows / Ask-bar geometry in sync
     // across DrawCardTitle, MeasureCardTitleHeight, and the renderer's rows-top + hit-tests.
@@ -1655,30 +1655,31 @@ internal sealed class ForegroundOverlay : IDisposable
     }
 
     /// <summary>
-    /// Draws the answer-panel chrome — a pure-glass close (✕) button at top-left and an
-    /// expand/restore button at top-right — and records their hit rects (target px). The buttons
-    /// are translucent glass (faint fill + bright rim + glyph), no black gradient.
+    /// Draws the answer-panel chrome — a pure-glass close (✕) button at top-left and a
+    /// settings (⚙ gear) button at top-right — and records their hit rects (target px). The buttons
+    /// are translucent glass (faint fill + bright rim + glyph), no black gradient. The gear reuses
+    /// the SAME gear glyph + icon text format as the Ask-bar gear so it reads identically.
     /// </summary>
     public void DrawCardChrome(D2D.ID2D1DeviceContext ctx, float cardLeft, float cardTop,
-                               float cardWidth, int pillHeight, bool expanded)
+                               float cardWidth, int pillHeight)
     {
         if (!_initialized || _chromeBrush is null) return;
 
         float r     = pillHeight * 0.26f;   // button radius (tunable)
         float inset = pillHeight * 0.20f;   // gap from the card corner (tunable)
-        float cy       = cardTop + inset + r;
-        float closeCx  = cardLeft + inset + r;
-        float expandCx = cardLeft + cardWidth - inset - r;
+        float cy         = cardTop + inset + r;
+        float closeCx    = cardLeft + inset + r;
+        float settingsCx = cardLeft + cardWidth - inset - r;
 
-        _closeRect  = new Vortice.RawRectF(closeCx - r, cy - r, closeCx + r, cy + r);
-        _expandRect = new Vortice.RawRectF(expandCx - r, cy - r, expandCx + r, cy + r);
+        _closeRect    = new Vortice.RawRectF(closeCx - r, cy - r, closeCx + r, cy + r);
+        _settingsRect = new Vortice.RawRectF(settingsCx - r, cy - r, settingsCx + r, cy + r);
 
-        DrawGlassButton(ctx, closeCx, cy, r, isClose: true,  expanded: false);
-        DrawGlassButton(ctx, expandCx, cy, r, isClose: false, expanded: expanded);
+        DrawGlassButton(ctx, closeCx, cy, r, isClose: true);
+        DrawGlassButton(ctx, settingsCx, cy, r, isClose: false);
     }
 
     private void DrawGlassButton(D2D.ID2D1DeviceContext ctx, float cx, float cy, float r,
-                                 bool isClose, bool expanded)
+                                 bool isClose)
     {
         var center = new System.Numerics.Vector2(cx, cy);
 
@@ -1690,31 +1691,23 @@ internal sealed class ForegroundOverlay : IDisposable
 
         // Glyph.
         _chromeBrush.Opacity = 0.92f;                                   // glyph (tunable)
-        float g = r * 0.42f;                                            // glyph half-size (tunable)
         if (isClose)
         {
+            float g = r * 0.42f;                                        // glyph half-size (tunable)
             ctx.DrawLine(new System.Numerics.Vector2(cx - g, cy - g), new System.Numerics.Vector2(cx + g, cy + g), _chromeBrush, 2f);
             ctx.DrawLine(new System.Numerics.Vector2(cx - g, cy + g), new System.Numerics.Vector2(cx + g, cy - g), _chromeBrush, 2f);
         }
-        else if (!expanded)
-        {
-            // Corner-style arrow: a diagonal shaft with axis-aligned barbs at the tip (↗ collapsed / ↙ restore).
-            float barb = g * 0.62f;                                         // barb length (tunable; shorter than shaft half-size g)
-            var tail = new System.Numerics.Vector2(cx - g, cy + g);
-            var tip  = new System.Numerics.Vector2(cx + g, cy - g);
-            ctx.DrawLine(tail, tip, _chromeBrush, 2f);
-            ctx.DrawLine(tip, new System.Numerics.Vector2(tip.X - barb, tip.Y), _chromeBrush, 2f);
-            ctx.DrawLine(tip, new System.Numerics.Vector2(tip.X, tip.Y + barb), _chromeBrush, 2f);
-        }
         else
         {
-            // ↙ (restore): shaft top-right → bottom-left, arrowhead at bottom-left.
-            float barb = g * 0.62f;                                         // barb length (tunable)
-            var tail = new System.Numerics.Vector2(cx + g, cy - g);
-            var tip  = new System.Numerics.Vector2(cx - g, cy + g);
-            ctx.DrawLine(tail, tip, _chromeBrush, 2f);
-            ctx.DrawLine(tip, new System.Numerics.Vector2(tip.X + barb, tip.Y), _chromeBrush, 2f);
-            ctx.DrawLine(tip, new System.Numerics.Vector2(tip.X, tip.Y - barb), _chromeBrush, 2f);
+            // Settings gear: the SAME glyph + icon text format the Ask-bar gear uses, centred in the
+            // button rect via _gearFormat (Center/Center). Drawn with the glass chrome brush so it
+            // matches the close ✕. When the icon font is unavailable the gear simply doesn't draw —
+            // there is no vector fallback for the gear (the glass rim still reads as a button).
+            if (_gearFormat is not null && _micFontAvailable)
+            {
+                var glyphRect = new Vortice.RawRectF(cx - r, cy - r, cx + r, cy + r);
+                ctx.DrawText(GearGlyph, _gearFormat, glyphRect, _chromeBrush);
+            }
         }
 
         _chromeBrush.Opacity = 1f; // restore default for the next user of this brush

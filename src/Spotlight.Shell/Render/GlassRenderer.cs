@@ -249,11 +249,8 @@ internal sealed class GlassRenderer : IDisposable
 
     /// <summary>Close (✕) button rect in TARGET px (valid after a Draw). Host hit-tests this.</summary>
     public Vortice.RawRectF CloseRectPx => _overlay?.CloseRect ?? default;
-    /// <summary>Expand (↗) button rect in TARGET px (valid after a Draw). Host hit-tests this.</summary>
-    public Vortice.RawRectF ExpandRectPx => _overlay?.ExpandRect ?? default;
-
-    /// <summary>True when the answer panel is expanded — set by the host; flips the expand glyph.</summary>
-    public bool Expanded { get; set; }
+    /// <summary>Settings (⚙ gear) button rect in TARGET px (valid after a Draw). Host hit-tests this.</summary>
+    public Vortice.RawRectF SettingsRectPx => _overlay?.SettingsRect ?? default;
 
     /// <summary>
     /// The pill height (TARGET px) the overlay keys its settings layout off — the SAME
@@ -1044,7 +1041,7 @@ internal sealed class GlassRenderer : IDisposable
                 lookAlpha, _spinClock.Elapsed.TotalSeconds, pillH, LookingLabelText);
         }
 
-        // Answer-panel chrome (close/expand): only on the open answer panel — not while looking,
+        // Answer-panel chrome (close/settings): only on the open answer panel — not while looking,
         // not in settings, and only when the card actually has size. Otherwise clear the hit rects
         // so a stale rect can't be clicked when the panel is hidden.
         if (!SettingsMode && !InLookingPhase && _bCard.X > 0f && _bCard.Y > 0f)
@@ -1053,7 +1050,7 @@ internal sealed class GlassRenderer : IDisposable
             float chCardLeft = (_cCard.X + chHalfW) - _bCard.X;
             float chCardTop  = (_cCard.Y + chHalfH) - _bCard.Y;
             float chCardW    = _bCard.X * 2f;
-            _overlay.DrawCardChrome(_d2dContext!, chCardLeft, chCardTop, chCardW, pillH, Expanded);
+            _overlay.DrawCardChrome(_d2dContext!, chCardLeft, chCardTop, chCardW, pillH);
         }
         else
         {

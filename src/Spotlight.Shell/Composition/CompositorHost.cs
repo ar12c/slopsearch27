@@ -73,7 +73,6 @@ internal sealed class CompositorHost : IDisposable
     private readonly SettingsPanel _settingsPanel = new();
     private bool _settingsOpen;
     private bool _lastSettingsOpen; // previous-frame _settingsOpen, to detect open/close edges
-    private bool _lastExpanded; // previous-frame _expanded, to detect expand/restore toggles
     private float _modelScrollPx;   // vertical scroll offset (px) of the settings model list
     private int _lastSelectedModel = -1; // tracks selection changes to auto-scroll the selected row into view
 
@@ -140,10 +139,6 @@ internal sealed class CompositorHost : IDisposable
     // _animClock seconds when we last entered the Looking (loading) phase — drives the
     // "Looking into it" → "Working" label switch via LookingLabel.ForElapsed.
     private float _lookingStartSec;
-
-    // True while the answer panel is expanded (the ↗ button toggles it). Reset to false on a new
-    // query (entering Looking) and on a fresh summon. The renderer reads it via GlassRenderer.Expanded.
-    private bool _expanded;
 
     // Geometry snapshot captured at the START of a phase so springs interpolate FROM wherever the
     // previous phase had reached (no pops when phases chain mid-flight). All in window-centre-origin
@@ -431,7 +426,6 @@ internal sealed class CompositorHost : IDisposable
         _settingsOpen = false;
         _lastSettingsOpen = false;
         CancelSettingsFetch();
-        _expanded = false;
 
         // No leftover text selection or in-progress mouse gesture on a fresh summon.
         _answerSel = null;
@@ -1061,31 +1055,6 @@ internal sealed class CompositorHost : IDisposable
             _lastState = state;
         }
 
-        // Expand/restore toggled while the answer panel is open → re-morph so BOTH width and height
-        // spring to the new size (Tracking alone would snap the width). Other transitions above keep
-        // _lastExpanded in sync via the unconditional assignment below.
-        if (!_settingsOpen && _expanded != _lastExpanded
-            && (state == SpotlightState.Answered || state == SpotlightState.Streaming || state == SpotlightState.Error))
-        {
-            SnapshotFrom();
-            _phaseStartSec = now;
-            _phase = MorphPhase.Morph;
-            _trackTargetHalfY = -1f; // re-seed Tracking height after the morph hands off
-        }
-        _lastExpanded = _expanded;
-
-        // Expanded answer panel: grow the card targets toward a larger floating panel, clamped to
-        // the window work area (keep a margin from the edges). Both Morph and Tracking read these,
-        // and an expand/restore toggle (handled above) fires a fresh Morph so the change springs.
-        if (_expanded)
-        {
-            const float ExpandWidthFactor = 1.6f; // expanded width vs the pill (tunable)
-            float maxHalfX = (_winWidth * 0.5f) - _margin;
-            fullHalfX = MathF.Min(maxHalfX, (_pillWidth * 0.5f) * ExpandWidthFactor);
-            float maxHalfY = ((_winHeight * 0.5f) - _margin - cardTopY) * 0.5f; // bottom stays within margin
-            contentHalfY = MathF.Max(lookHalfY, maxHalfY);
-        }
-
         // ---- Evaluate the active phase into _cur* (eased, window-centre-origin px). ---------
         float elapsed = now - _phaseStartSec;
         EvaluatePhase(state, elapsed, cardTopY, fullHalfX, contentHalfY, lookHalfX, lookHalfY);
@@ -1104,7 +1073,6 @@ internal sealed class CompositorHost : IDisposable
         // Advance the loading label ("Looking into it" → "Working") based on time since we
         // entered the Looking phase. Harmless when not loading (only drawn during the look phase).
         _glassRenderer.LookingLabelText = LookingLabel.ForElapsed(now - _lookingStartSec);
-        _glassRenderer.Expanded = _expanded; // renderer flips the expand glyph (↗/↙) to match
 
         _glassRenderer.SetBodyGeometry(
             pillCenter, pillHalf,
@@ -1129,7 +1097,6 @@ internal sealed class CompositorHost : IDisposable
                 // Idle→Looking: the small pill pops in (scale .55→1).
                 _phase = MorphPhase.LookEntrance;
                 _lookingStartSec = now; // start the label clock for Looking→Working
-                _expanded = false;      // a new query always opens collapsed
                 break;
 
             case SpotlightState.Streaming:
@@ -1343,8 +1310,8 @@ internal sealed class CompositorHost : IDisposable
         if (answerLayout && _glassRenderer is not null)
         {
             // Title reserved at _pillWidth (base pill width), consistent with the answer-rows
-            // reservation above. When the panel expands, DrawCardTitle measures at the wider card
-            // width — so this slightly OVER-reserves (extra bottom slack) but never under-reserves.
+            // reservation above. The card is content-driven (no expand), so this width matches the
+            // width DrawCardTitle measures at — the reservation neither over- nor under-reserves.
             float titleH = _glassRenderer.MeasureCardTitleHeightPx(_viewModel.Question, _pillWidth, _pillHeight);
             if (titleH > 0f)
                 topInset = _pillHeight * ForegroundOverlay.TitleTopFrac + titleH + _pillHeight * 0.10f;
@@ -1406,10 +1373,11 @@ internal sealed class CompositorHost : IDisposable
                     BeginDismiss();
                     return IntPtr.Zero;
                 }
-                // Expand (↗) on the answer panel → toggle the larger floating panel.
-                if (_glassRenderer is not null && PointInRect(cx, cy, _glassRenderer.ExpandRectPx))
+                // Settings (⚙ gear) on the answer panel → open settings (same path as the Ask-bar gear).
+                if (_glassRenderer is not null && PointInRect(cx, cy, _glassRenderer.SettingsRectPx))
                 {
-                    _expanded = !_expanded;
+                    if (_settingsOpen) CloseSettings(save: false);
+                    else               OpenSettings();
                     return IntPtr.Zero;
                 }
 
