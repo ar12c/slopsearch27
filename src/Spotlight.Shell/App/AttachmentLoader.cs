@@ -68,6 +68,8 @@ internal static class AttachmentLoader
             };
             if (isText)
             {
+                // Decodes as UTF-8 (the .NET default for File.ReadAllText, with BOM detection); any
+                // I/O failure is caught below and the file is dropped (null) as unsupported.
                 string text = File.ReadAllText(path);
                 return AiAttachment.FromTextFile(fileName, "text/plain", text);
             }

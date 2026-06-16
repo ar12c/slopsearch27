@@ -100,7 +100,9 @@ internal sealed class CompositorHost : IDisposable
     // True while the file dialog is open. While set, the focus-loss auto-hide is suppressed (the modal
     // dialog steals focus and must NOT dismiss the overlay). Reset when the picker task completes and
     // defensively on summon/reset.
-    private bool _pickerOpen;
+    // volatile: written in the picker continuation (background thread, in its finally) and read on the
+    // message thread (the WM_ACTIVATE focus-loss guard), so the cross-thread access must be ordered.
+    private volatile bool _pickerOpen;
 
     private int _dumpIndex;
     private bool _vsyncPaced;   // true when the host loop paces on the frame-latency waitable
@@ -451,6 +453,9 @@ internal sealed class CompositorHost : IDisposable
         // Defensive: a fresh summon clears the picker-open flag so a stale flag (e.g. a dialog that
         // was dismissed without our continuation seen) can't suppress the next focus-loss auto-hide.
         _pickerOpen = false;
+        // ...and drain any picker results still queued from a previous session so files picked in a
+        // stale dialog can't bleed into the fresh overlay (RenderTick would otherwise add them).
+        while (_attachmentQueue.TryDequeue(out _)) { }
     }
 
     /// <summary>
