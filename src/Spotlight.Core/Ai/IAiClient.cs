@@ -14,7 +14,19 @@ public interface IAiClient
     /// or one <see cref="AiStreamEventKind.Error"/> on failure. Must not throw for
     /// network/HTTP/parse failures — surface them as an Error event instead.
     /// </summary>
-    IAsyncEnumerable<AiStreamEvent> StreamAsync(string query, AiEndpoint endpoint, CancellationToken ct = default);
+    /// <param name="query">The user's text query.</param>
+    /// <param name="endpoint">Connection details and optional system prompt.</param>
+    /// <param name="attachments">
+    /// Optional file attachments. When non-empty the user message <c>content</c> field
+    /// becomes a multimodal parts array (OpenAI vision shape). When <see langword="null"/>
+    /// or empty the body is byte-identical to a text-only request.
+    /// </param>
+    /// <param name="ct">Cancellation token.</param>
+    IAsyncEnumerable<AiStreamEvent> StreamAsync(
+        string query,
+        AiEndpoint endpoint,
+        IReadOnlyList<AiAttachment>? attachments = null,
+        CancellationToken ct = default);
 
     /// <summary>
     /// Fetches the list of available model ids from <c>GET {endpoint.BaseUrl}/models</c>.

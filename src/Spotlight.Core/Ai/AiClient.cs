@@ -46,6 +46,7 @@ public sealed class AiClient : IAiClient
     public async IAsyncEnumerable<AiStreamEvent> StreamAsync(
         string query,
         AiEndpoint endpoint,
+        IReadOnlyList<AiAttachment>? attachments = null,
         [EnumeratorCancellation] CancellationToken ct = default)
     {
         var url = endpoint.BaseUrl.TrimEnd('/') + "/chat/completions";
@@ -57,7 +58,23 @@ public sealed class AiClient : IAiClient
         var messages = new List<object>();
         if (!string.IsNullOrEmpty(endpoint.SystemPrompt))
             messages.Add(new { role = "system", content = endpoint.SystemPrompt });
-        messages.Add(new { role = "user", content = query });
+
+        // When attachments are present the content field becomes a multimodal parts
+        // array (OpenAI vision shape). When there are no attachments the content is
+        // kept as a plain string so the serialized body is byte-identical to requests
+        // made before multimodal support was added.
+        if (attachments is { Count: > 0 })
+        {
+            var parts = new List<object>();
+            parts.Add(new { type = "text", text = query });
+            foreach (var attachment in attachments)
+                parts.Add(attachment.ToContentPart());
+            messages.Add(new { role = "user", content = (object)parts });
+        }
+        else
+        {
+            messages.Add(new { role = "user", content = query });
+        }
 
         var bodyJson = JsonSerializer.Serialize(new
         {
