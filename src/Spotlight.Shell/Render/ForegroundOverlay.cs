@@ -80,6 +80,11 @@ internal sealed class ForegroundOverlay : IDisposable
     // Segoe Fluent Icons / Segoe MDL2 settings (gear) glyph, drawn left of the mic (Task 8).
     private const string GearGlyph = "";
 
+    // Gear icon glyph size as a fraction of the Ask-bar pill height (slightly smaller than the mic).
+    // Used both when creating _gearFormat in EnsureFormats and in the Ask-bar gear draw pass so the two
+    // stay in sync; the answer-panel chrome gear reuses _gearFormat and inherits this automatically.
+    private const float GearIconFactor = 0.30f;
+
     // ---- Device-independent (DirectWrite) -------------------------------------
     private IDWriteFactory3? _dwriteFactory;
     private IDWriteTextFormat? _textFormat;     // typed query text
@@ -626,7 +631,7 @@ internal sealed class ForegroundOverlay : IDisposable
         // Task 8 — settings panel formats. The gear shares the icon family/availability probe with
         // the mic (computed just above). Sizes scale off the pill height like the rest of the overlay.
         _gearFormat?.Dispose();
-        float gearSize = height * 0.30f; // slightly smaller than the mic (tunable)
+        float gearSize = height * GearIconFactor; // slightly smaller than the mic (tunable)
         _gearFormat = _dwriteFactory!.CreateTextFormat(
             iconFamily,
             FontWeight.Normal,
@@ -896,7 +901,7 @@ internal sealed class ForegroundOverlay : IDisposable
         float micRightEdge = pillLeft + w - h * 0.42f;   // smaller right margin → icons sit a bit further right
         float micLeft     = micRightEdge - micSize;
 
-        float gearSize = h * 0.30f;            // matches the gear format size (tunable)
+        float gearSize = h * GearIconFactor;   // matches the gear format size (tunable)
         float gearGap  = h * 0.10f;            // gap between gear and mic (tunable)
         float gearRightEdge = micLeft - gearGap;
         float gearLeft = gearRightEdge - gearSize;

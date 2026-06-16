@@ -563,6 +563,17 @@ internal sealed class CompositorHost : IDisposable
     }
 
     /// <summary>
+    /// Toggles the settings panel: opens it if closed, or closes it without saving if open
+    /// (close-without-save mirrors the Ask-bar gear's intentional discard behaviour). Shared by
+    /// both gear hit-test sites (Ask-bar gear and answer-panel chrome gear).
+    /// </summary>
+    private void ToggleSettings()
+    {
+        if (_settingsOpen) CloseSettings(save: false);
+        else               OpenSettings();
+    }
+
+    /// <summary>
     /// Bumps the fetch token, captures it, and kicks off a background <c>ListModelsAsync</c> against
     /// the just-loaded settings. The task only ENQUEUES its result — RenderTick applies it on the
     /// message thread (the single mutator of panel state), respecting the threading contract.
@@ -1362,8 +1373,7 @@ internal sealed class CompositorHost : IDisposable
                 // starts a drag or selection.
                 if (_glassRenderer is not null && PointInRect(cx, cy, _glassRenderer.GearRectPx))
                 {
-                    if (_settingsOpen) CloseSettings(save: false);
-                    else               OpenSettings();
+                    ToggleSettings();
                     return IntPtr.Zero;
                 }
 
@@ -1373,11 +1383,10 @@ internal sealed class CompositorHost : IDisposable
                     BeginDismiss();
                     return IntPtr.Zero;
                 }
-                // Settings (⚙ gear) on the answer panel → open settings (same path as the Ask-bar gear).
+                // Settings (⚙ gear) on the answer panel → toggle settings via the shared ToggleSettings helper.
                 if (_glassRenderer is not null && PointInRect(cx, cy, _glassRenderer.SettingsRectPx))
                 {
-                    if (_settingsOpen) CloseSettings(save: false);
-                    else               OpenSettings();
+                    ToggleSettings();
                     return IntPtr.Zero;
                 }
 
