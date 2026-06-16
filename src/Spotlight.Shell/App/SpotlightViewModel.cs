@@ -195,7 +195,7 @@ internal sealed class SpotlightViewModel
         {
             try
             {
-                await foreach (AiStreamEvent ev in _client.StreamAsync(query, endpoint, ct).ConfigureAwait(false))
+                await foreach (AiStreamEvent ev in _client.StreamAsync(query, endpoint, ct: ct).ConfigureAwait(false))
                 {
                     if (ct.IsCancellationRequested)
                         break;
