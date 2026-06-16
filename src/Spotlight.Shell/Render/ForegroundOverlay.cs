@@ -77,12 +77,18 @@ internal sealed class ForegroundOverlay : IDisposable
     // Segoe Fluent Icons / Segoe MDL2 microphone glyph.
     private const string MicGlyph = "";
 
-    // Segoe Fluent Icons / Segoe MDL2 settings (gear) glyph, drawn left of the mic (Task 8).
+    // Segoe Fluent Icons / Segoe MDL2 settings (gear) glyph — used ONLY for the answer-panel chrome
+    // gear button (DrawGlassButton / DrawCardChrome). The Ask-bar left glyph is now the paperclip.
     private const string GearGlyph = "";
 
-    // Gear icon glyph size as a fraction of the Ask-bar pill height (slightly smaller than the mic).
-    // Used both when creating _gearFormat in EnsureFormats and in the Ask-bar gear draw pass so the two
-    // stay in sync; the answer-panel chrome gear reuses _gearFormat and inherits this automatically.
+    // Segoe Fluent Icons Attach glyph (U+E723), drawn to the LEFT of the mic in the Ask bar as
+    // the attach-files affordance (Task 4). Same icon font as GearGlyph/MicGlyph; same size factor as
+    // the old Ask-bar paperclip/attach so the layout is unchanged. The chrome gear (DrawGlassButton) is unaffected.
+    private const string PaperclipGlyph = "";
+
+    // Paperclip/attach and chrome-gear icon glyph size as a fraction of the Ask-bar pill height
+    // (slightly smaller than the mic). Used in EnsureFormats (_gearFormat size) and the Ask-bar
+    // paperclip draw pass so format and draw stay in sync. The chrome gear reuses _gearFormat.
     private const float GearIconFactor = 0.30f;
 
     // ---- Device-independent (DirectWrite) -------------------------------------
@@ -107,12 +113,14 @@ internal sealed class ForegroundOverlay : IDisposable
     private IDWriteTextFormat? _settingsLabelFormat; // small section labels ("Base URL", "API Key", "Model")
     private IDWriteTextFormat? _settingsFieldFormat; // editable field + model-row body text
     private IDWriteTextFormat? _settingsHintFormat;  // "Press Enter to save · Esc to cancel" hint
-    // Gear rect in TARGET px, valid after Draw — the host hit-tests clicks against it.
-    private Vortice.RawRectF _gearRect;
+    // Attach-button rect in TARGET px, valid after Draw. Exposed as AttachRect so a later task can
+    // wire it to a file picker (Task 5). Updated unconditionally (regardless of field text) since
+    // attaching files makes sense whether or not the user has already typed text.
+    private Vortice.RawRectF _attachRect;
 
-    /// <summary>The gear button's bounding rect in TARGET px. Valid only after <see cref="Draw"/>
-    /// has run for the current frame; the host uses it to hit-test settings-toggle clicks.</summary>
-    public Vortice.RawRectF GearRect => _gearRect;
+    /// <summary>The paperclip/attach button's bounding rect in TARGET px. Valid only after
+    /// <see cref="Draw"/> has run for the current frame; exposed for future file-picker wiring.</summary>
+    public Vortice.RawRectF AttachRect => _attachRect;
 
     // Close/settings button rects in TARGET px, valid after DrawCardChrome — the host hit-tests these.
     private Vortice.RawRectF _closeRect;
@@ -898,7 +906,7 @@ internal sealed class ForegroundOverlay : IDisposable
         _caretRedBrush!.Opacity = 1f;
         _caretBlueBrush!.Opacity = 1f;
 
-        // ---- Mic + gear: fade out while typing, fade back in when the field is empty ----
+        // ---- Mic + paperclip: fade out while typing, fade back in when the field is empty ----
         // Ease _iconFade toward 1 (empty) or 0 (has text) using a small time constant so the icons
         // dissolve rather than pop. Frame-rate independent (exp smoothing on the blink clock's dt).
         {
@@ -917,15 +925,15 @@ internal sealed class ForegroundOverlay : IDisposable
         float micRightEdge = pillLeft + w - h * 0.42f;   // smaller right margin → icons sit a bit further right
         float micLeft     = micRightEdge - micSize;
 
-        float gearSize = h * GearIconFactor;   // matches the gear format size (tunable)
-        float gearGap  = h * 0.10f;            // gap between gear and mic (tunable)
-        float gearRightEdge = micLeft - gearGap;
-        float gearLeft = gearRightEdge - gearSize;
-        var gearRect = new Vortice.RawRectF(gearLeft, pillTop, gearRightEdge, pillTop + h);
+        float gearSize = h * GearIconFactor;   // matches the paperclip/chrome-gear format size (tunable)
+        float attachGap  = h * 0.10f;           // gap between paperclip/attach and mic (tunable)
+        float attachRightEdge = micLeft - attachGap;
+        float attachLeft = attachRightEdge - gearSize;
+        var attachIconRect = new Vortice.RawRectF(attachLeft, pillTop, attachRightEdge, pillTop + h);
 
-        // The gear is clickable only while the field is EMPTY (target-visible) — a fading-out gear
-        // must not open settings mid-keystroke.
-        _gearRect = hasText ? default : gearRect;
+        // The paperclip/attach button is exposed unconditionally — attaching files makes sense
+        // whether or not the user has typed text (unlike the old gear which was settings-only).
+        _attachRect = attachIconRect;
 
         if (_iconFade > 0.01f)
         {
@@ -945,9 +953,10 @@ internal sealed class ForegroundOverlay : IDisposable
             else
                 DrawMicGeometry(ctx, micLeft, micRightEdge, pillTop, h, micSize);
 
-            // ---- Gear (settings) — left of the mic ----
+            // ---- Paperclip/attach (left of the mic) — Ask-bar attach-files affordance ----
+            // Uses PaperclipGlyph (U+E723); the chrome gear (DrawGlassButton) still draws GearGlyph.
             if (_micFontAvailable)
-                ctx.DrawText(GearGlyph, _gearFormat!, gearRect, _textGradientBrush ?? (D2D.ID2D1Brush)_textBrush!);
+                ctx.DrawText(PaperclipGlyph, _gearFormat!, attachIconRect, _textGradientBrush ?? (D2D.ID2D1Brush)_textBrush!);
 
             // Restore opacities so later consumers (placeholder gradient, answer text, etc.) are unaffected.
             if (_textGradientBrush is not null) _textGradientBrush.Opacity = prevGrad;
@@ -1527,6 +1536,39 @@ internal sealed class ForegroundOverlay : IDisposable
     }
 
     /// <summary>
+    /// Measures the width (target px) of the looking-pill content group: orb cluster diameter +
+    /// gap + measured label width + 2 * <paramref name="padX"/> symmetric horizontal padding.
+    /// Use this to set the looking-pill glass half-width so the pill hugs its content and re-fits
+    /// when the label changes (Looking into it -> Working). Mirrors the metrics
+    /// <see cref="DrawLookingContent"/> uses so draw and measure always agree.
+    /// </summary>
+    /// <param name="pillHeight">Pill height in physical px (same as DrawLookingContent).</param>
+    /// <param name="label">Current label text (e.g. "Looking into it" or "Working").</param>
+    /// <param name="padX">Symmetric horizontal padding to add on each side of the content group.</param>
+    public float MeasureLookingContentWidth(int pillHeight, string label, float padX)
+    {
+        if (!_initialized || _dwriteFactory is null) return 0f;
+        EnsureFormats(pillHeight);
+        if (_lookingFormat is null) return 0f;
+
+        // Mirror DrawLookingContent constants exactly so draw and measure agree.
+        float clusterRadius = pillHeight * 0.16f;   // orbit radius (tunable; mirrors DrawLookingContent)
+        float orbBaseRadius = pillHeight * 0.05f;   // resting orb radius (tunable)
+        float stageR = clusterRadius + orbBaseRadius * OrbLoader.ActiveScale; // half-extent incl. grown orb
+        float gap    = 9f;                          // cluster-to-label gap px (mirrors DrawLookingContent)
+
+        string labelText = string.IsNullOrEmpty(label) ? "Looking into it" : label;
+        float maxLabelW = 400f;
+        float labelH    = pillHeight * 0.38f;
+        float labelW;
+        using (var layout = _dwriteFactory.CreateTextLayout(labelText, _lookingFormat, maxLabelW, labelH))
+            labelW = layout.Metrics.WidthIncludingTrailingWhitespace;
+
+        float stageDiam = stageR * 2f;
+        return stageDiam + gap + labelW + padX * 2f;
+    }
+
+    /// <summary>
     /// Draws the loading content (a 6-orb "opposite-pair swap" cluster + label) centered over the
     /// looking pill, fading out as <paramref name="lookAlpha"/> falls toward zero.
     ///
@@ -1760,7 +1802,7 @@ internal sealed class ForegroundOverlay : IDisposable
     /// Draws the answer-panel chrome — a pure-glass close (✕) button at top-left and a
     /// settings (⚙ gear) button at top-right — and records their hit rects (target px). The buttons
     /// are translucent glass (faint fill + bright rim + glyph), no black gradient. The gear reuses
-    /// the SAME gear glyph + icon text format as the Ask-bar gear so it reads identically.
+    /// the SAME gear glyph + icon text format as the Ask-bar paperclip/attach so it reads identically.
     /// </summary>
     public void DrawCardChrome(D2D.ID2D1DeviceContext ctx, float cardLeft, float cardTop,
                                float cardWidth, int pillHeight)
@@ -1801,7 +1843,7 @@ internal sealed class ForegroundOverlay : IDisposable
         }
         else
         {
-            // Settings gear: the SAME glyph + icon text format the Ask-bar gear uses, centred in the
+            // Settings gear: the SAME glyph + icon text format the Ask-bar paperclip/attach uses, centred in the
             // button rect via _gearFormat (Center/Center). Drawn with the glass chrome brush so it
             // matches the close ✕. When the icon font is unavailable the gear simply doesn't draw —
             // there is no vector fallback for the gear (the glass rim still reads as a button).

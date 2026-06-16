@@ -243,9 +243,10 @@ internal sealed class GlassRenderer : IDisposable
     // HitTestAnswer reads this so click-to-place matches what was drawn. Seeded from _rowsTopPx.
     private float _rowsTopDrawnPx;
 
-    /// <summary>The gear button's rect in TARGET px (valid after a Draw). The host hit-tests
-    /// settings-toggle clicks against it. Default (all-zero) until the overlay has drawn.</summary>
-    public Vortice.RawRectF GearRectPx => _overlay?.GearRect ?? default;
+    /// <summary>The paperclip/attach button's rect in TARGET px (valid after a Draw). Exposed for
+    /// future file-picker wiring (Task 5); a later task will hit-test this to open the file picker.
+    /// Default (all-zero) until the overlay has drawn.</summary>
+    public Vortice.RawRectF AttachRectPx => _overlay?.AttachRect ?? default;
 
     /// <summary>Close (✕) button rect in TARGET px (valid after a Draw). Host hit-tests this.</summary>
     public Vortice.RawRectF CloseRectPx => _overlay?.CloseRect ?? default;
@@ -1498,6 +1499,15 @@ internal sealed class GlassRenderer : IDisposable
     /// </summary>
     public float MeasureQuestionBubbleHeightPx(string question, float cardWidth, int pillHeight)
         => _overlay?.MeasureQuestionBubbleHeight(question, cardWidth, pillHeight) ?? 0f;
+
+    /// <summary>
+    /// Width (target px) of the looking-pill content group (orb cluster + gap + label) plus
+    /// 2 x <paramref name="padX"/> symmetric horizontal padding — use this to set the looking
+    /// pill half-width so the glass hugs the content and re-fits when the label changes.
+    /// Returns 0 before the overlay formats exist (first frame).
+    /// </summary>
+    public float MeasureLookingContentWidthPx(int pillHeight, string label, float padX)
+        => _overlay?.MeasureLookingContentWidth(pillHeight, label, padX) ?? 0f;
 
     /// <summary>(settings field, insertion index) under (x,y) target px, or null. The masked API key
     /// is passed so indices map to the dots the overlay drew.</summary>

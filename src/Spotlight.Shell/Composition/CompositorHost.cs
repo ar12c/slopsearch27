@@ -1038,13 +1038,23 @@ internal sealed class CompositorHost : IDisposable
         // Falls back to the reserved _cardHeight when there are no rows yet (e.g. just-streaming).
         float contentHalfY = ComputeContentHalfHeight();
 
-        // Small "Looking into it…" pill geometry (the morph's start shape).
-        float lookHalfX = (_pillWidth * LookPillWidthFrac) * 0.5f;
+        // Small looking-pill geometry (the morph's start shape). Width hugs the orb cluster +
+        // label so the pill re-fits when the label changes (Looking into it → Working). Compute the
+        // current label FIRST so the measurement and the renderer draw from the same string this tick.
+        // `now` and `state` are also needed just below the looking block; declare them here.
+        SpotlightState state = _viewModel.State;
+        float now = (float)_animClock.Elapsed.TotalSeconds;
+        string lookingLabel = LookingLabel.ForElapsed(now - _lookingStartSec);
+        float lookPillPadX = LookPillHeight * 0.30f; // symmetric horizontal padding (tunable)
+        float measuredLookW = _glassRenderer?.MeasureLookingContentWidthPx(
+            _pillHeight, lookingLabel, lookPillPadX) ?? 0f;
+        float lookHalfX = measuredLookW > 1f
+            ? measuredLookW * 0.5f
+            : (_pillWidth * LookPillWidthFrac) * 0.5f; // fallback before formats exist
         float lookHalfY = LookPillHeight * 0.5f;
 
         // ---- Detect view-model state transitions and (re)start phases. ---------------------
-        SpotlightState state = _viewModel.State;
-        float now = (float)_animClock.Elapsed.TotalSeconds;
+        // (SpotlightState state and float now declared above for lookingLabel computation.)
 
         // Settings open/close drives the SAME scale-up morph, but independently of _viewModel.State
         // (which is Idle while settings is open). On an OPEN edge we snapshot + start Morph (it hands
@@ -1083,7 +1093,7 @@ internal sealed class CompositorHost : IDisposable
 
         // Advance the loading label ("Looking into it" → "Working") based on time since we
         // entered the Looking phase. Harmless when not loading (only drawn during the look phase).
-        _glassRenderer.LookingLabelText = LookingLabel.ForElapsed(now - _lookingStartSec);
+        _glassRenderer.LookingLabelText = lookingLabel; // computed above for lookHalfX measure
 
         _glassRenderer.SetBodyGeometry(
             pillCenter, pillHalf,
@@ -1370,13 +1380,11 @@ internal sealed class CompositorHost : IDisposable
                 int cy = (short)((lpd >> 16) & 0xFFFF);
                 bool shiftDown = (Win32.GetKeyState(Win32.VK_SHIFT) & 0x8000) != 0;
 
-                // Gear click → toggle settings (open if closed, close-without-saving if open). Never
-                // starts a drag or selection.
-                if (_glassRenderer is not null && PointInRect(cx, cy, _glassRenderer.GearRectPx))
-                {
-                    ToggleSettings();
-                    return IntPtr.Zero;
-                }
+                // TODO(attachments): wire AttachRectPx to the file picker
+                //   if (_glassRenderer is not null && PointInRect(cx, cy, _glassRenderer.AttachRectPx))
+                //   { /* open file picker */ return IntPtr.Zero; }
+                // Settings is opened ONLY via the answer-panel chrome gear (SettingsRectPx), not the
+                // Ask-bar paperclip. The Ask-bar gear → settings path was removed in Task 4.
 
                 // Close (✕) on the answer panel → dismiss the overlay (same as Esc / focus loss).
                 if (_glassRenderer is not null && PointInRect(cx, cy, _glassRenderer.CloseRectPx))
