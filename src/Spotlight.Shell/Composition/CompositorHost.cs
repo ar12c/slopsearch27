@@ -1046,8 +1046,8 @@ internal sealed class CompositorHost : IDisposable
         float now = (float)_animClock.Elapsed.TotalSeconds;
         string lookingLabel = LookingLabel.ForElapsed(now - _lookingStartSec);
         float lookPillPadX = LookPillHeight * 0.30f; // symmetric horizontal padding (tunable)
-        float measuredLookW = _glassRenderer?.MeasureLookingContentWidthPx(
-            _pillHeight, lookingLabel, lookPillPadX) ?? 0f;
+        float measuredLookW = _glassRenderer.MeasureLookingContentWidthPx(
+            _pillHeight, lookingLabel, lookPillPadX);
         float lookHalfX = measuredLookW > 1f
             ? measuredLookW * 0.5f
             : (_pillWidth * LookPillWidthFrac) * 0.5f; // fallback before formats exist
