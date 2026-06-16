@@ -15,6 +15,7 @@ internal static class Win32
 
     public const uint CS_HREDRAW = 0x0002;
     public const uint CS_VREDRAW = 0x0001;
+    public const uint CS_DBLCLKS = 0x0008;   // window class receives WM_*BUTTONDBLCLK (word-select)
 
     // Extended styles
     public const int WS_EX_NOREDIRECTIONBITMAP = 0x00200000; // per-pixel transparency w/ Composition
@@ -58,6 +59,7 @@ internal static class Win32
     public const int VK_END     = 0x23;
     public const int VK_RETURN  = 0x0D;   // Enter — reserved for Task 4 (not handled yet)
     public const int VK_CONTROL = 0x11;
+    public const int VK_SHIFT   = 0x10;   // Shift — extends a text selection on arrow/Home/End
     public const int VK_A       = 0x41;   // Ctrl+A  select-all
     public const int VK_C       = 0x43;   // Ctrl+C  copy
     public const int VK_V       = 0x56;   // Ctrl+V  paste
@@ -79,6 +81,8 @@ internal static class Win32
     public const uint WM_MOUSEMOVE = 0x0200;
     public const uint WM_LBUTTONDOWN = 0x0201;
     public const uint WM_LBUTTONUP = 0x0202;
+    public const uint WM_LBUTTONDBLCLK = 0x0203;   // double-click → word-select (needs CS_DBLCLKS)
+    public const uint WM_MOUSEWHEEL = 0x020A;       // vertical wheel → scroll the settings model list
     public const uint WM_CAPTURECHANGED = 0x0215;
 
     // Message-pump / wait constants for the vsync-paced render loop.

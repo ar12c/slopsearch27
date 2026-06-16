@@ -114,7 +114,8 @@ internal sealed class SettingsPanel
     /// </summary>
     /// <param name="vk">Win32 virtual-key code.</param>
     /// <param name="ctrl">True when Ctrl is held (for Ctrl+A/C/V on the text fields).</param>
-    public bool HandleKey(int vk, bool ctrl)
+    /// <param name="shift">True when Shift is held (extends the selection on arrow/Home/End).</param>
+    public bool HandleKey(int vk, bool ctrl, bool shift)
     {
         // Tab cycles focus regardless of which field is active.
         if (vk == Interop.Win32.VK_TAB)
@@ -140,13 +141,34 @@ internal sealed class SettingsPanel
             return false;
         }
 
-        if (vk == Interop.Win32.VK_BACK)   { f.Backspace(); return true; }
-        if (vk == Interop.Win32.VK_DELETE) { f.Delete();    return true; }
-        if (vk == Interop.Win32.VK_LEFT)   { f.MoveLeft();  return true; }
-        if (vk == Interop.Win32.VK_RIGHT)  { f.MoveRight(); return true; }
-        if (vk == Interop.Win32.VK_HOME)   { f.MoveHome();  return true; }
-        if (vk == Interop.Win32.VK_END)    { f.MoveEnd();   return true; }
+        if (vk == Interop.Win32.VK_BACK)   { f.Backspace();        return true; }
+        if (vk == Interop.Win32.VK_DELETE) { f.Delete();           return true; }
+        if (vk == Interop.Win32.VK_LEFT)   { f.MoveLeft(shift);    return true; }
+        if (vk == Interop.Win32.VK_RIGHT)  { f.MoveRight(shift);   return true; }
+        if (vk == Interop.Win32.VK_HOME)   { f.MoveHome(shift);    return true; }
+        if (vk == Interop.Win32.VK_END)    { f.MoveEnd(shift);     return true; }
         return false;
+    }
+
+    /// <summary>
+    /// Places the caret at <paramref name="index"/> in <paramref name="field"/> and focuses it
+    /// (mouse press / drag). With <paramref name="extend"/> the anchor is kept so the selection
+    /// grows. No-op for the (non-text) Model field.
+    /// </summary>
+    public void SetCaret(Field field, int index, bool extend)
+    {
+        if (field == Field.Model) return;
+        Focused = field;
+        (field == Field.BaseUrl ? _baseUrl : _apiKey).SetCaret(index, extend);
+    }
+
+    /// <summary>Selects the word at <paramref name="index"/> in <paramref name="field"/> and focuses
+    /// it (double-click). No-op for the Model field.</summary>
+    public void SelectWordAt(Field field, int index)
+    {
+        if (field == Field.Model) return;
+        Focused = field;
+        (field == Field.BaseUrl ? _baseUrl : _apiKey).SelectWordAt(index);
     }
 
     /// <summary>Focus a specific field (used by click routing).</summary>

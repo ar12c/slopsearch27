@@ -242,11 +242,27 @@ float4 PS(VSOut i) : SV_Target
     float tCard = saturate((p.y - (cCard.y - bCard.y)) / max(2.0 * bCard.y, 1.0)); // 0=card top, 1=card bottom
     float tLocal = (sdCard_ < sdPill_) ? tCard : tPill;                              // local t for the nearer body
 
-    float gradAlpha = 0.97 * exp(-2.368 * tLocal * tLocal) * TopShade;    // Gaussian decay: convex, matches demo
+    // Hold the rich crown black across the top 0-20% of each body, THEN run the convex decay
+    // over the remaining 20-100% — so the solid-black band reads larger before fading to clear.
+    float tHold  = 0.20;
+    float tShift = saturate((tLocal - tHold) / (1.0 - tHold));
+    float gradAlpha = 0.97 * exp(-2.368 * tShift * tShift) * TopShade;    // Gaussian decay after the hold
     float3 gradColor = lerp(float3(0.0, 0.0, 0.0),                        // pure black at the crown
                             float3(0.165, 0.165, 0.204),                   // dark blue-grey at the foot (rgba 42,42,52)
                             tLocal);
     outRGB = lerp(outRGB, gradColor, saturate(gradAlpha));
+
+    // ---- Top & bottom edge light (glass rim catching light) -------------------
+    // A bright band hugging the TOP and BOTTOM edges only. depth is px inside the
+    // glass (0 at the rim), so (1 - smoothstep(0,4,depth)) is a 4px band at the very edge. The
+    // rim's outward normal n points up at the top (n.y<0) and down at the bottom (n.y>0), so
+    // weighting by saturate(-n.y) / saturate(n.y) keeps the light on top/bottom and fades it out
+    // around the corners and along the sides.
+    float rimBand = 1.0 - smoothstep(0.0, 4.0, depth);
+    float topRim  = rimBand * saturate(-n.y);
+    float botRim  = rimBand * saturate( n.y);
+    outRGB += (topRim * 0.36 + botRim * 0.26) * float3(1.0, 1.0, 1.0);
+    outRGB = saturate(outRGB);
 
     float a = alphaMask;
     return float4(saturate(outRGB) * a, a); // premultiplied for the composition surface

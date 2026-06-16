@@ -13,6 +13,13 @@ namespace Spotlight.Core.Ai;
 /// </summary>
 public sealed class AiClient : IAiClient
 {
+    /// <summary>
+    /// Sent on every request. Cloudflare-fronted endpoints (e.g. voidai) reject
+    /// requests that arrive with no User-Agent — and .NET's <see cref="HttpClient"/>
+    /// sends none by default — so an explicit value is required or every call 403s.
+    /// </summary>
+    private const string UserAgent = "LiquidSpotlight/1.0";
+
     private readonly HttpClient _http;
 
     /// <summary>Creates a client with an injected <see cref="HttpClient"/> (used in tests).</summary>
@@ -30,6 +37,7 @@ public sealed class AiClient : IAiClient
         var url = endpoint.BaseUrl.TrimEnd('/') + "/chat/completions";
 
         using var request = new HttpRequestMessage(HttpMethod.Post, url);
+        request.Headers.UserAgent.ParseAdd(UserAgent);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", endpoint.ApiKey);
 
         var messages = new List<object>();
@@ -97,6 +105,7 @@ public sealed class AiClient : IAiClient
         try
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
+            request.Headers.UserAgent.ParseAdd(UserAgent);
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", endpoint.ApiKey);
 
             using var response = await _http.SendAsync(request, ct).ConfigureAwait(false);

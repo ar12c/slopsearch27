@@ -85,7 +85,8 @@ internal sealed class BackdropSource : IDisposable
             return;
         }
 
-        // 1. Wrap the shared DXGI device as a WinRT IDirect3DDevice.
+        // 1. Wrap the shared DXGI device as a WinRT IDirect3DDevice (kept for the lifetime of the
+        //    source — reused across pause/resume; only the frame pool + session are rebuilt).
         int hr = Win32.CreateDirect3D11DeviceFromDXGIDevice(_dxgiDevice.NativePointer, out IntPtr inspectable);
         if (hr < 0)
             throw new COMException("CreateDirect3D11DeviceFromDXGIDevice failed", hr);
@@ -93,7 +94,42 @@ internal sealed class BackdropSource : IDisposable
         Marshal.Release(inspectable);
         Log("Wrapped shared DXGI device as WinRT IDirect3DDevice.");
 
-        // 2. Build a GraphicsCaptureItem for the monitor under the window.
+        // 2. Request borderless capture access ONCE for the process (removes the yellow WGC
+        //    indicator border on Win11+). This is done here — never on Resume — because it
+        //    blocking-waits on an async WinRT call (GetAwaiter().GetResult()); Resume runs inside
+        //    the WndProc on the STA message thread, where a blocking-wait could deadlock. Access
+        //    is process-wide, so every session built later can set IsBorderRequired=false.
+        try
+        {
+            var status = GraphicsCaptureAccess
+                .RequestAccessAsync(GraphicsCaptureAccessKind.Borderless)
+                .GetAwaiter().GetResult();
+            Log($"Borderless capture access requested (access={status}).");
+        }
+        catch (Exception ex)
+        {
+            Log($"Could not request borderless capture access ({ex.Message}); yellow border may remain.");
+        }
+
+        // 3. Build the capture item + frame pool + session and start capturing.
+        CreateSession();
+        _supported = true;
+    }
+
+    /// <summary>
+    /// Builds a FRESH capture item, free-threaded frame pool, and capture session for the monitor
+    /// the window is currently on, and starts capturing. Used by both <see cref="Start"/> and
+    /// <see cref="Resume"/>.
+    ///
+    /// <para>Each (re)start creates a NEW frame pool: WGC allows only ONE capture session per
+    /// <see cref="Direct3D11CaptureFramePool"/>, so reusing a pool whose session was disposed to
+    /// create a second session throws E_UNEXPECTED ("Catastrophic failure"). Rebuilding the pool
+    /// every time is the supported pattern. Re-resolving the monitor here also picks up the
+    /// overlay having moved to a different monitor while hidden.</para>
+    /// </summary>
+    private void CreateSession()
+    {
+        // Build a GraphicsCaptureItem for the monitor under the window.
         IntPtr hmon = Win32.MonitorFromWindow(_hwnd, Win32.MONITOR_DEFAULTTONEAREST);
         var factory = GraphicsCaptureItem.As<IGraphicsCaptureItemInterop>();
         Guid iid = IID_GraphicsCaptureItem;
@@ -103,9 +139,9 @@ internal sealed class BackdropSource : IDisposable
         _poolSize = _item.Size;
         Log($"GraphicsCaptureItem for monitor 0x{hmon:X} created, size {_poolSize.Width}x{_poolSize.Height}.");
 
-        // 3. FREE-THREADED frame pool: FrameArrived fires on a WGC worker thread the moment a
-        //    frame is captured (no dependence on the UI thread's dispatcher/vsync cadence), so
-        //    we always have the freshest desktop content stashed for the next render tick.
+        // FREE-THREADED frame pool: FrameArrived fires on a WGC worker thread the moment a frame is
+        // captured (no dependence on the UI thread's dispatcher/vsync cadence), so we always have
+        // the freshest desktop content stashed for the next render tick.
         _framePool = Direct3D11CaptureFramePool.CreateFreeThreaded(
             _winrtDevice,
             DirectXPixelFormat.B8G8R8A8UIntNormalized,
@@ -115,45 +151,68 @@ internal sealed class BackdropSource : IDisposable
 
         _session = _framePool.CreateCaptureSession(_item);
 
-        // Best-effort cosmetic option (throws on older builds → ignore).
+        // Best-effort cosmetic options (throw on older builds → ignore).
         try { _session.IsCursorCaptureEnabled = false; } catch { /* older build */ }
-
-        // Remove the yellow WGC capture indicator border (Win11+). Requires borderless
-        // capture access; best-effort so older builds just keep the border.
-        try
-        {
-            var status = GraphicsCaptureAccess
-                .RequestAccessAsync(GraphicsCaptureAccessKind.Borderless)
-                .GetAwaiter().GetResult();
-            _session.IsBorderRequired = false;
-            Log($"Borderless capture requested (access={status}); IsBorderRequired=false set.");
-        }
-        catch (Exception ex)
-        {
-            Log($"Could not disable capture border ({ex.Message}); yellow border may remain.");
-        }
+        try { _session.IsBorderRequired = false; } catch { /* older build / access not granted */ }
 
         _session.StartCapture();
-        _supported = true;
         Log($"Capture session started (B8G8R8A8, {BufferCount} buffers, free-threaded + FrameArrived).");
     }
 
     /// <summary>
-    /// Pauses live capture while the overlay is hidden (battery). Disposes the capture session
-    /// so the engine stops producing frames; the frame pool, item, and WinRT device are kept so
-    /// <see cref="Resume"/> can re-create the session cheaply. The cached frame in the renderer
-    /// stays valid for the next summon. No-op if unsupported or already paused.
+    /// Pauses live capture while the overlay is hidden (battery). Tears the capture session,
+    /// frame pool, AND item all the way down (the WinRT device is kept). <see cref="Resume"/>
+    /// rebuilds them from scratch — the pool CANNOT be reused for a new session (see
+    /// <see cref="CreateSession"/>). No-op if unsupported or already paused.
     /// </summary>
     public void Pause()
     {
         if (!_supported || _paused)
             return;
-        // Unsubscribe before disposing the session (mirrors Dispose) so no FrameArrived fires
-        // against a torn-down session while paused. Resume re-subscribes.
+        TearDownSession();
+        _paused = true;
+        Log("Capture paused (session + frame pool released; overlay hidden).");
+    }
+
+    /// <summary>
+    /// Resumes live capture on re-summon by building a brand-new item + frame pool + session
+    /// (see <see cref="CreateSession"/>). No-op if unsupported or not paused.
+    /// </summary>
+    public void Resume()
+    {
+        if (!_supported || !_paused)
+            return;
+        try
+        {
+            CreateSession();
+            _paused = false;
+            Log("Capture resumed (item + frame pool + session rebuilt; overlay summoned).");
+        }
+        catch (Exception ex)
+        {
+            // A WGC failure here would otherwise propagate across the native WndProc callback
+            // boundary (Alt+Space -> Summon -> ResumeCapture) and crash the process. Disable
+            // further capture (static fallback) and keep state consistent.
+            Log($"Resume failed ({ex.Message}); disabling live capture (static fallback).");
+            TearDownSession();
+            _supported = false;
+            _paused = false;
+        }
+    }
+
+    /// <summary>
+    /// Unsubscribes FrameArrived and disposes the session, frame pool, and item, dropping any
+    /// stashed frames. The WinRT device is intentionally KEPT (reused across pause/resume).
+    /// </summary>
+    private void TearDownSession()
+    {
         if (_framePool is not null)
             _framePool.FrameArrived -= OnFrameArrived;
         try { _session?.Dispose(); } catch { /* ignore */ }
+        try { _framePool?.Dispose(); } catch { /* ignore */ }
         _session = null;
+        _framePool = null;
+        _item = null;
         // Drop any stashed frame so we don't hand the renderer a stale buffer on resume.
         lock (_gate)
         {
@@ -162,46 +221,6 @@ internal sealed class BackdropSource : IDisposable
             _inFlight?.Dispose();
             _inFlight = null;
             _hasNew = false;
-        }
-        _paused = true;
-        Log("Capture paused (session released; overlay hidden).");
-    }
-
-    /// <summary>
-    /// Resumes live capture on re-summon by re-creating the capture session against the kept
-    /// frame pool/item and starting it. No-op if unsupported or not paused.
-    /// </summary>
-    public void Resume()
-    {
-        if (!_supported || !_paused)
-            return;
-        if (_framePool is null || _item is null)
-        {
-            Log("Resume skipped: frame pool/item unavailable.");
-            return;
-        }
-        // Re-subscribe (Pause unsubscribed) before re-creating the session.
-        _framePool.FrameArrived += OnFrameArrived;
-        try
-        {
-            _session = _framePool.CreateCaptureSession(_item);
-            try { _session.IsCursorCaptureEnabled = false; } catch { /* older build */ }
-            try { _session.IsBorderRequired = false; } catch { /* older build / no access */ }
-            _session.StartCapture();
-            _paused = false;
-            Log("Capture resumed (session re-created; overlay summoned).");
-        }
-        catch (Exception ex)
-        {
-            // A WGC failure here would otherwise propagate across the native WndProc callback
-            // boundary (Alt+Space -> Summon -> ResumeCapture) and crash the process. Disable
-            // further capture (static fallback) and keep state consistent.
-            Log($"Resume failed ({ex.Message}); disabling live capture (static fallback).");
-            _framePool.FrameArrived -= OnFrameArrived;
-            try { _session?.Dispose(); } catch { /* ignore */ }
-            _session = null;
-            _supported = false;
-            _paused = false;
         }
     }
 

@@ -108,7 +108,7 @@
   /* ---- ONE morphing panel: small "Looking into it" pill -> expands into the answers ---- */
   .panel {
     align-self: center;       /* starts compact + centered, grows out symmetrically */
-    width: 210px;
+    width: 172px;
     height: 0;
     margin-top: 0;
     opacity: 0;
@@ -260,7 +260,7 @@
     state = 'looking';
     // small "Looking into it" pill expands below the search bar
     panel.classList.add('show');
-    panel.style.width = '210px';
+    panel.style.width = '172px';
     panel.style.height = '40px';
     lookContent.style.opacity = '1';
     after(620, openAnswer);                 // quick beat, then the pill MORPHS into the answers
@@ -303,7 +303,7 @@
     buffer = '';
     renderQuery();
     panel.classList.remove('show', 'answer');
-    panel.style.width = '210px';
+    panel.style.width = '172px';
     panel.style.height = '0px';
     lookContent.style.opacity = '1';
     cardInner.innerHTML = '';

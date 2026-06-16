@@ -88,9 +88,15 @@ internal sealed class TextInputField
         }
     }
 
-    /// <summary>Move caret one character left. If there is a selection, collapse to its start.</summary>
-    public void MoveLeft()
+    /// <summary>Move caret one character left. With <paramref name="extend"/> the anchor is kept
+    /// (Shift+Left grows the selection); without it, an existing selection collapses to its start.</summary>
+    public void MoveLeft(bool extend = false)
     {
+        if (extend)
+        {
+            if (_caretIndex > 0) _caretIndex--;
+            return; // anchor unchanged → selection extends
+        }
         if (HasSelection)
         {
             _caretIndex = SelectionStart;
@@ -102,9 +108,15 @@ internal sealed class TextInputField
         _anchor = _caretIndex;
     }
 
-    /// <summary>Move caret one character right. If there is a selection, collapse to its end.</summary>
-    public void MoveRight()
+    /// <summary>Move caret one character right. With <paramref name="extend"/> the anchor is kept
+    /// (Shift+Right grows the selection); without it, an existing selection collapses to its end.</summary>
+    public void MoveRight(bool extend = false)
     {
+        if (extend)
+        {
+            if (_caretIndex < _buf.Count) _caretIndex++;
+            return; // anchor unchanged → selection extends
+        }
         if (HasSelection)
         {
             _caretIndex = SelectionEnd;
@@ -116,18 +128,54 @@ internal sealed class TextInputField
         _anchor = _caretIndex;
     }
 
-    /// <summary>Move caret to the start of the buffer (Home).</summary>
-    public void MoveHome()
+    /// <summary>Move caret to the start of the buffer (Home). With <paramref name="extend"/> the
+    /// anchor is kept so Shift+Home selects from the caret back to the start.</summary>
+    public void MoveHome(bool extend = false)
     {
         _caretIndex = 0;
-        _anchor = _caretIndex;
+        if (!extend) _anchor = _caretIndex;
     }
 
-    /// <summary>Move caret to the end of the buffer (End).</summary>
-    public void MoveEnd()
+    /// <summary>Move caret to the end of the buffer (End). With <paramref name="extend"/> the
+    /// anchor is kept so Shift+End selects from the caret to the end.</summary>
+    public void MoveEnd(bool extend = false)
     {
         _caretIndex = _buf.Count;
-        _anchor = _caretIndex;
+        if (!extend) _anchor = _caretIndex;
+    }
+
+    /// <summary>
+    /// Places the caret at <paramref name="index"/> (clamped). With <paramref name="extend"/> the
+    /// anchor is kept (mouse drag / Shift+click extends the selection); without it the selection
+    /// collapses to the caret (mouse press starts a fresh, empty selection). This is the seam the
+    /// host's mouse handlers drive.
+    /// </summary>
+    public void SetCaret(int index, bool extend = false)
+    {
+        _caretIndex = Math.Clamp(index, 0, _buf.Count);
+        if (!extend) _anchor = _caretIndex;
+    }
+
+    /// <summary>
+    /// Selects the whitespace-delimited "word" containing <paramref name="index"/> (double-click).
+    /// A run of non-whitespace characters is a word; if the index sits on whitespace, the run of
+    /// whitespace is selected instead. The caret lands at the end of the selected run.
+    /// </summary>
+    public void SelectWordAt(int index)
+    {
+        int n = _buf.Count;
+        if (n == 0) { _anchor = _caretIndex = 0; return; }
+
+        int i = Math.Clamp(index, 0, n - 1);
+        // If the click was at the very end (index == n), bias to the last character.
+        bool whitespaceRun = char.IsWhiteSpace(_buf[i]);
+        int start = i;
+        while (start > 0 && char.IsWhiteSpace(_buf[start - 1]) == whitespaceRun) start--;
+        int end = i;
+        while (end < n && char.IsWhiteSpace(_buf[end]) == whitespaceRun) end++;
+
+        _anchor = start;
+        _caretIndex = end;
     }
 
     /// <summary>Select all text (Ctrl+A). Anchor at 0, caret at end.</summary>

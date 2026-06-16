@@ -34,5 +34,14 @@
     <None Include="system_prompt.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <!-- Bundled Satoshi fonts (repo-root Fonts/). Copied next to the exe under Fonts/ and loaded at
+         runtime into a private DirectWrite collection by Render/ForegroundOverlay.TryLoadAppFonts —
+         the app renders in Satoshi without the fonts being installed system-wide. -->
+    <None Include="..\..\Fonts\Satoshi-Variable.ttf" Link="Fonts\Satoshi-Variable.ttf">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="..\..\Fonts\Satoshi-VariableItalic.ttf" Link="Fonts\Satoshi-VariableItalic.ttf">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
   </ItemGroup>
 </Project>

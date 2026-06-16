@@ -78,6 +78,21 @@ public class AiClientTests
     }
 
     [Fact]
+    public async Task Request_IncludesUserAgentHeader()
+    {
+        // Cloudflare-fronted endpoints (e.g. voidai) reject requests with no
+        // User-Agent. .NET's HttpClient sends none by default, so AiClient must
+        // set one explicitly or every call 403s.
+        var handler = new RecordingHandler(HttpStatusCode.OK, FixtureText("stream_basic.txt"));
+        var client = new AiClient(new HttpClient(handler));
+
+        await CollectAsync(client.StreamAsync("hi", Endpoint));
+
+        Assert.NotNull(handler.Request);
+        Assert.NotEmpty(handler.Request!.Headers.UserAgent);
+    }
+
+    [Fact]
     public async Task Http401_YieldsSingleError_NoDone()
     {
         var handler = new RecordingHandler(HttpStatusCode.Unauthorized, "");

@@ -17,12 +17,18 @@ internal static class Program
         try
         {
             using var host = new CompositorHost();
+            // Bar width scales to the display: ~33% of the primary monitor's physical width
+            // (Per-Monitor-V2 aware, so SM_CXSCREEN is physical px). Clamped to a sane floor so a
+            // tiny/odd display can't produce a sliver. Falls back to 1040 if the metric is 0.
+            int screenW = Win32.GetSystemMetrics(Win32.SM_CXSCREEN);
+            int pillWidth = screenW > 0 ? Math.Max(720, (int)MathF.Round(screenW * 0.33f)) : 1040;
+
             // Taller, narrower rounded glass pill with a 72px margin for its drop shadow.
             // The window also reserves room BELOW the pill for the Ask-AI answer card (gap +
             // cardHeight), which the merged-body shader fuses to the pill when an answer is
             // shown (Task 5). The pill stays top-centre and unmoved whether or not the card is
             // visible. Persists until the user exits via the tray Quit item (no auto-close).
-            host.Run(pillWidth: 1040, pillHeight: 150, margin: 72,
+            host.Run(pillWidth: pillWidth, pillHeight: 185, margin: 72,
                      cardGap: 26, cardHeight: 540);
             Console.WriteLine("[Spotlight] Completed without fatal error.");
         }
