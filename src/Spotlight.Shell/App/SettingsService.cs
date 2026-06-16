@@ -83,9 +83,7 @@ internal static class SettingsService
             // Strip whitespace/newlines first: a key pasted with a trailing newline would otherwise
             // be stored verbatim and later blow up header construction ("New-line characters are not
             // allowed in header values"), surfacing as a silent "couldn't reach" on every request.
-            string? cleanKey = model.ApiKey is null
-                ? null
-                : model.ApiKey.Replace("\r", "").Replace("\n", "").Trim();
+            string? cleanKey = model.ApiKey?.Replace("\r", "").Replace("\n", "").Trim();
             string? cipher = string.IsNullOrEmpty(cleanKey) ? null : Dpapi.Protect(cleanKey);
             if (!string.IsNullOrEmpty(cleanKey) && cipher is null)
                 Log("WARNING: DPAPI Protect failed; writing settings WITHOUT the key (it must be re-entered).");

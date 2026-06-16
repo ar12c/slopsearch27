@@ -109,9 +109,9 @@ public sealed class AiClient : IAiClient
             if (!response!.IsSuccessStatusCode)
             {
                 string detail = await ReadErrorBodyAsync(response, ct).ConfigureAwait(false);
-                var message = $"HTTP {(int)response.StatusCode} {response.ReasonPhrase}".TrimEnd();
-                if (detail.Length > 0)
-                    message += $": {detail}";
+                var message = detail.Length > 0
+                    ? $"HTTP {(int)response.StatusCode} {response.ReasonPhrase?.TrimEnd()}: {detail}"
+                    : $"HTTP {(int)response.StatusCode} {response.ReasonPhrase}".TrimEnd();
                 yield return AiStreamEvent.ForError(message);
                 yield break;
             }

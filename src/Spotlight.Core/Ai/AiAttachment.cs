@@ -52,6 +52,11 @@ public sealed class AiAttachment
     /// </summary>
     public string? TextContent { get; }
 
+    // Lazy base-64 encoding of ImageBytes. ImageBytes is immutable so the encoding is a pure
+    // function of a fixed input; cache it so repeated calls to ToContentPart() (e.g. on retries)
+    // don't re-encode the same bytes.
+    private string? _base64Cache;
+
     private AiAttachment(
         AiAttachmentKind kind,
         string fileName,
@@ -138,7 +143,7 @@ public sealed class AiAttachment
                 type = "image_url",
                 image_url = new
                 {
-                    url = $"data:{MimeType};base64,{Convert.ToBase64String(ImageBytes!)}",
+                    url = $"data:{MimeType};base64,{_base64Cache ??= Convert.ToBase64String(ImageBytes!)}",
                 },
             },
             AiAttachmentKind.TextFile => new

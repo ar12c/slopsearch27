@@ -1326,7 +1326,7 @@ internal sealed class CompositorHost : IDisposable
             // width DrawQuestionBubble measures at — the reservation neither over- nor under-reserves.
             float bubbleH = _glassRenderer.MeasureQuestionBubbleHeightPx(_viewModel.Question, _pillWidth, _pillHeight);
             if (bubbleH > 0f)
-                topInset = _pillHeight * ForegroundOverlay.QuestionBubbleTopFrac + bubbleH + _pillHeight * 0.10f;
+                topInset = _pillHeight * ForegroundOverlay.QuestionBubbleTopFrac + bubbleH + _pillHeight * ForegroundOverlay.QuestionBubbleGapFrac;
             bottomPad += _pillHeight + _pillHeight * ForegroundOverlay.AnswerPadFrac; // Ask bar + its inset
         }
 

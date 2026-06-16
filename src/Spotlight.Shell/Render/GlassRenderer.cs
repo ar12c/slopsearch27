@@ -1014,7 +1014,7 @@ internal sealed class GlassRenderer : IDisposable
             // answer never overlaps the bubble.
             float bubbleH = _overlay.MeasureQuestionBubbleHeight(Title, cardWidthPx, pillH);
             if (bubbleH > 0f)
-                rowsTop = cardTopPx + pillH * ForegroundOverlay.QuestionBubbleTopFrac + bubbleH + pillH * 0.10f;
+                rowsTop = cardTopPx + pillH * ForegroundOverlay.QuestionBubbleTopFrac + bubbleH + pillH * ForegroundOverlay.QuestionBubbleGapFrac;
 
             // ----- "Ask" follow-up bar pinned to the card bottom -----
             // Reuse the SAME query Draw path (text/caret/selection/mic/gear) at a relocated rect.
@@ -1496,7 +1496,7 @@ internal sealed class GlassRenderer : IDisposable
     /// used by the host to reserve room above the answer rows. Returns 0 for an empty question or
     /// before the overlay's formats exist.
     /// </summary>
-    public float MeasureQuestionBubbleHeightPx(string question, int cardWidth, int pillHeight)
+    public float MeasureQuestionBubbleHeightPx(string question, float cardWidth, int pillHeight)
         => _overlay?.MeasureQuestionBubbleHeight(question, cardWidth, pillHeight) ?? 0f;
 
     /// <summary>(settings field, insertion index) under (x,y) target px, or null. The masked API key
