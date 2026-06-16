@@ -305,10 +305,14 @@ internal sealed class ForegroundOverlay : IDisposable
     // without limit as the final row's text streams in.
     private readonly Dictionary<string, float> _rowHeightCache = new();
 
-    // Single-entry memo for MeasureQuestionBubbleHeight: key = "pillH|cardW|question", value = measured px.
-    // The question only changes on Submit and cardW/pillH are stable per-frame, so hit-rate is ~100%.
-    private string? _bubbleHeightKey;
-    private float   _bubbleHeightVal;
+    // Single-entry memo for the question bubble's raw text measure. The question only changes on
+    // Submit and cardW/pillH are stable per-frame, so hit-rate is ~100%. Storing W+H alongside the
+    // key lets MeasureQuestionBubbleHeight and DrawQuestionBubble share one IDWriteTextLayout per
+    // submit event rather than one per caller per frame. DrawQuestionBubble still creates its own
+    // draw layout per frame (like the per-row layouts in DrawAnswerRows); only the measured width+height
+    // is cached here in _bubbleCache. Tuple field order matches the EnsureBubbleMeasure check order so
+    // key and value fields stay visually grouped and can never go partially stale.
+    private (string? Question, int PillH, float CardW, float W, float H) _bubbleCache;
 
     // Answer-card text padding as a fraction of pill height. Used for the LEFT inset (here) AND the
     // TOP inset (GlassRenderer._rowsTopPx references this same constant) so the answer text sits with
@@ -1171,7 +1175,7 @@ internal sealed class ForegroundOverlay : IDisposable
                     }
                 }
 
-                // Y offset: SpringEvaluator.Value(9, 0, elapsed, 0.26s, Spring).
+                // Y offset: SpringEvaluator.Value(RevealRiseFrom=16, 0, elapsed, RevealDuration=0.55s, Spring).
                 // The Spring curve overshoots progress past 1.0, momentarily pushing Y
                 // below 0 (negative = upward) — that is the -2px rebound at 70% in the
                 // CSS @keyframes. Once elapsed >= RevealDuration the evaluator clamps to
@@ -1613,6 +1617,10 @@ internal sealed class ForegroundOverlay : IDisposable
     /// <summary>Fraction of the base pill height from the card top to the question bubble top (below the
     /// chrome row). The renderer reads this to place the answer rows below the bubble.</summary>
     public const float QuestionBubbleTopFrac = 0.78f;   // bubble top = cardTop + pillHeight·QuestionBubbleTopFrac
+    /// <summary>Gap between the bubble bottom and the first answer row, as a fraction of the base
+    /// pill height. Referenced by both <see cref="GlassRenderer"/> (draw) and
+    /// <see cref="CompositorHost"/> (card-height reservation) so tuning it once keeps both in sync.</summary>
+    public const float QuestionBubbleGapFrac = 0.10f;   // tunable
 
     /// <summary>Left/right inset of the card body the bubble lives in (matches the answer rows'
     /// <see cref="AnswerPadFrac"/>). The bubble's right edge sits at this inset; its left edge floats.</summary>
@@ -1626,12 +1634,34 @@ internal sealed class ForegroundOverlay : IDisposable
 
     /// <summary>Fraction of the card body width the bubble may grow to before the question wraps to
     /// more lines (an iMessage-style "hug the text, cap the width" bubble).</summary>
-    private const float BubbleMaxWidthFrac = 0.78f; // tunable
+    private const float BubbleMaxWidthFrac = 0.78f; // tunable. Coincidentally equal to QuestionBubbleTopFrac
+                                                     // but semantically independent (width cap vs. vertical
+                                                     // placement) — tune separately.
 
     /// <summary>Width (px) of the card body the bubble is laid out within (card width minus the two
     /// insets). Shared by draw and measure so they agree on the wrap/cap geometry.</summary>
     private static float BubbleBodyWidth(float cardWidth, float h)
         => MathF.Max(1f, cardWidth - BubbleInset(h) * 2f);
+
+    /// <summary>
+    /// Populates <see cref="_bubbleCache"/>.W / .H via a single-entry cache keyed on
+    /// (pillHeight, cardWidth, question). A cache hit is free and allocates nothing;
+    /// a miss calls <see cref="MeasureQuestionText"/> (one <c>IDWriteTextLayout</c>) and stores
+    /// both dimensions so the measure layout is not re-allocated each frame.
+    /// </summary>
+    private void EnsureBubbleMeasure(string question, float cardWidth, int pillHeight)
+    {
+        // ReferenceEquals is sufficient for the question: the same string object is passed every
+        // frame until the next Submit. cardWidth uses whole-pixel coarsening (1px tolerance) because
+        // the Spring animation advances _bCard.X by sub-pixel increments each frame, producing
+        // distinct float bit-patterns that would miss an exact == check on every frame of the card
+        // open/close animation. Sub-pixel cardWidth differences do not shift the text layout.
+        if (pillHeight == _bubbleCache.PillH
+            && MathF.Abs(cardWidth - _bubbleCache.CardW) < 1f
+            && ReferenceEquals(question, _bubbleCache.Question)) return;
+        var (w, h) = MeasureQuestionText(question, cardWidth, pillHeight);
+        _bubbleCache = (question, pillHeight, cardWidth, w, h);
+    }
 
     /// <summary>
     /// Measures the question bubble's wrapped TEXT layout for <paramref name="question"/> in a card of
@@ -1646,8 +1676,7 @@ internal sealed class ForegroundOverlay : IDisposable
         if (!_initialized || string.IsNullOrEmpty(question) || _dwriteFactory is null || _questionFormat is null)
             return (0f, 0f);
         float h = pillHeight;
-        float bodyW   = BubbleBodyWidth(cardWidth, h);
-        float maxBubbleW = bodyW * BubbleMaxWidthFrac;
+        float maxBubbleW = BubbleBodyWidth(cardWidth, h) * BubbleMaxWidthFrac;
         float maxTextW   = MathF.Max(1f, maxBubbleW - BubblePadX(h) * 2f); // wrap width for the text
         using IDWriteTextLayout layout = _dwriteFactory.CreateTextLayout(question, _questionFormat, maxTextW, 100000f);
         // WidthIncludingTrailingWhitespace so the bubble hugs the true line width; height already
@@ -1660,19 +1689,16 @@ internal sealed class ForegroundOverlay : IDisposable
     /// Measures the question bubble's full wrapped height (px) — text height plus the bubble's vertical
     /// padding — for <paramref name="question"/> in a card of the given width at base pill height
     /// <paramref name="pillHeight"/>. Returns 0 for an empty question. The renderer adds this to the
-    /// bubble top to find where the answer rows begin. Memoised on "pillH|cardW|question".
+    /// bubble top to find where the answer rows begin. Memoised via a single-entry tuple cache keyed
+    /// on (pillHeight, cardWidth, question) with identity comparison on the question string.
     /// </summary>
     public float MeasureQuestionBubbleHeight(string question, float cardWidth, int pillHeight)
     {
-        if (!_initialized || string.IsNullOrEmpty(question) || _dwriteFactory is null) return 0f;
+        if (!_initialized || string.IsNullOrEmpty(question)) return 0f;
         EnsureFormats(pillHeight);
-        if (_questionFormat is null) return 0f;
-        string key = $"{pillHeight}|{cardWidth:F1}|{question}";
-        if (key == _bubbleHeightKey) return _bubbleHeightVal;
-        (float _, float textH) = MeasureQuestionText(question, cardWidth, pillHeight);
-        _bubbleHeightKey = key;
-        _bubbleHeightVal = textH <= 0f ? 0f : textH + BubblePadY(pillHeight) * 2f;
-        return _bubbleHeightVal;
+        if (_questionFormat is null || _dwriteFactory is null) return 0f;
+        EnsureBubbleMeasure(question, cardWidth, pillHeight);
+        return _bubbleCache.H <= 0f ? 0f : _bubbleCache.H + BubblePadY(pillHeight) * 2f;
     }
 
     /// <summary>
@@ -1701,7 +1727,8 @@ internal sealed class ForegroundOverlay : IDisposable
         float h = pillHeight;
         float padX = BubblePadX(h), padY = BubblePadY(h);
 
-        (float textW, float textH) = MeasureQuestionText(question, cardWidth, pillHeight);
+        EnsureBubbleMeasure(question, cardWidth, pillHeight);
+        float textW = _bubbleCache.W, textH = _bubbleCache.H;
         if (textH <= 0f) return;
 
         // Bubble box hugs the text + padding; right edge pinned to the body's right inset, left floats.
@@ -1710,17 +1737,21 @@ internal sealed class ForegroundOverlay : IDisposable
         float bubbleRight = cardLeft + cardWidth - BubbleInset(h);
         float bubbleLeft  = bubbleRight - bubbleW;
         float bubbleTop   = cardTop + h * QuestionBubbleTopFrac;
-        float bubbleBottom = bubbleTop + bubbleH;
         float radius = BubbleRadius(h);
 
         var box = new D2D.RoundedRectangle(
-            new Vortice.RawRectF(bubbleLeft, bubbleTop, bubbleRight, bubbleBottom), radius, radius);
+            new Vortice.RawRectF(bubbleLeft, bubbleTop, bubbleRight, bubbleTop + bubbleH), radius, radius);
         ctx.FillRoundedRectangle(box, _bubbleFillBrush);   // subtle white-tint glass fill
         ctx.DrawRoundedRectangle(box, _bubbleRimBrush, 1f); // slightly brighter 1px rim
 
-        // Text inset by the bubble padding; wrapped within the bubble's content width.
+        // Text inset by the bubble padding; wrapped at the SAME cap the measure used (maxTextW =
+        // min(text, 0.78·body − 2·padX)) so draw and measure break lines identically. Wrapping at the
+        // cached ink width textW instead could break a line differently at fractional-DPI boundaries and
+        // overflow the box (which was sized from the measure). Each wrapped line's width is still ≤ textW,
+        // so the text stays inside the rounded rect (box content width = bubbleW − 2·padX = textW).
+        float maxTextW = MathF.Max(1f, BubbleBodyWidth(cardWidth, h) * BubbleMaxWidthFrac - padX * 2f);
         using IDWriteTextLayout layout = _dwriteFactory.CreateTextLayout(
-            question, _questionFormat, MathF.Max(1f, textW), 100000f);
+            question, _questionFormat, maxTextW, 100000f);
         ctx.DrawTextLayout(new Vector2(bubbleLeft + padX, bubbleTop + padY), layout,
             (D2D.ID2D1Brush)_bubbleTextBrush, D2D.DrawTextOptions.None);
     }
